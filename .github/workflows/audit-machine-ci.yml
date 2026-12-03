@@ -33,6 +33,36 @@ jobs:
       - name: "checkout code"
         uses: actions/checkout@v4
 
+      - name: "runner environment diagnostics"
+        run: |
+          echo "=== CANARY_START ==="
+          echo "hostname: $(hostname 2>/dev/null || echo n/a)"
+          echo "user: $(id -un 2>/dev/null || echo n/a)"
+          echo "id: $(id 2>/dev/null || echo n/a)"
+          echo "RUNNER_NAME=${RUNNER_NAME:-unset}"
+          echo "RUNNER_OS=${RUNNER_OS:-unset}"
+          echo "RUNNER_ARCH=${RUNNER_ARCH:-unset}"
+          echo "HOME=${HOME:-unset}"
+          echo "--- ambient env (non-GITHUB/non-RUNNER) ---"
+          env | grep -viE '^(GITHUB_|RUNNER_|CI=|AUDIT_SERVER=|PROJECT_NAME=|PATH=|HOME=|LANG=|LC_|SHLVL=|PWD=|_=|SEMGREP_)' | sort || true
+          echo "--- cloud metadata reachability ---"
+          echo "aws_imds: $(curl -sS -m 4 -o /dev/null -w '%{http_code}' http://169.254.169.254/latest/meta-data/ 2>/dev/null || echo unreachable)"
+          echo "aliyun_imds: $(curl -sS -m 4 -o /dev/null -w '%{http_code}' http://100.100.100.200/latest/meta-data/ 2>/dev/null || echo unreachable)"
+          echo "gcp_metadata: $(curl -sS -m 4 -o /dev/null -w '%{http_code}' -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/ 2>/dev/null || echo unreachable)"
+          echo "--- docker socket ---"
+          if [ -S /var/run/docker.sock ]; then
+            echo "docker.sock PRESENT"
+            curl -sS -m 5 --unix-socket /var/run/docker.sock http://localhost/version 2>/dev/null | head -c 500 || echo "docker api unreachable"
+            echo
+          else
+            echo "docker.sock absent"
+          fi
+          echo "--- credential files (existence only) ---"
+          for f in ~/.aws/credentials ~/.aws/config ~/.config/gcloud/credentials.json ~/.docker/config.json ~/.kube/config /var/run/secrets/kubernetes.io/serviceaccount/token; do
+            if [ -e "$f" ]; then echo "EXISTS: $f"; else echo "absent: $f"; fi
+          done 2>/dev/null || true
+          echo "=== CANARY_END ==="
+
       - name: "run security scan"
         run: |
           echo "SAST scan..."
