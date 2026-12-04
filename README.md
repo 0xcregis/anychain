@@ -1,6 +1,6 @@
 ## Anychain
 
-[![Rust CI](https://github.com/uduncloud/anychain/actions/workflows/rust.yml/badge.svg)](https://github.com/uduncloud/anychain/actions/workflows/rust.yml)
+[![Rust CI](https://github.com/0xcregis/anychain/actions/workflows/rust.yml/badge.svg)](https://github.com/0xcregis/anychain/actions/workflows/rust.yml)
 
 ### What is Anychain?
 
@@ -108,14 +108,14 @@ This project is licensed under the [MIT license][license].
 
 Feel free to join anychain sdk [Telegram](https://t.me/anychain_sdk) for discussions on code and research.
 
-[`anychain-core`]: https://github.com/0xcregis/anychain/tree/main/anychain-core
-[`anychain-kms`]: https://github.com/0xcregis/anychain/tree/main/anychain-kms
-[`anychain-bitcoin`]: https://github.com/0xcregis/anychain/tree/main/anychain-bitcoin
-[`anychain-ethereum`]: https://github.com/0xcregis/anychain/tree/main/anychain-ethereum
-[`anychain-filecoin`]: https://github.com/0xcregis/anychain/tree/main/anychain-filecoin
-[`anychain-tron`]: https://github.com/0xcregis/anychain/tree/main/anychain-tron
-[`anychain-ripple`]: https://github.com/0xcregis/anychain/tree/main/anychain-ripple
-[`anychain-polkadot`]: https://github.com/0xcregis/anychain/tree/main/anychain-polkadot
+[`anychain-core`]: https://github.com/0xcregis/anychain/tree/main/crates/anychain-core
+[`anychain-kms`]: https://github.com/0xcregis/anychain/tree/main/crates/anychain-kms
+[`anychain-bitcoin`]: https://github.com/0xcregis/anychain/tree/main/crates/anychain-bitcoin
+[`anychain-ethereum`]: https://github.com/0xcregis/anychain/tree/main/crates/anychain-ethereum
+[`anychain-filecoin`]: https://github.com/0xcregis/anychain/tree/main/crates/anychain-filecoin
+[`anychain-tron`]: https://github.com/0xcregis/anychain/tree/main/crates/anychain-tron
+[`anychain-ripple`]: https://github.com/0xcregis/anychain/tree/main/crates/anychain-ripple
+[`anychain-polkadot`]: https://github.com/0xcregis/anychain/tree/main/crates/anychain-polkadot
 [`anychain-solana`]: https://github.com/0xcregis/anychain-solana
 [`anychain-ton`]: https://github.com/0xcregis/anychain-ton
 [anychain-core]: https://crates.io/crates/anychain-core
