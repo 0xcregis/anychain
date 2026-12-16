@@ -3045,4 +3045,487 @@ mod tests {
             addr_holder_b, lines_b
         );
     }
+
+    #[test]
+    #[ignore]
+    fn test_live_testnet_ticket_create_and_concurrent_payments() {
+        use anychain_core::crypto::sha256;
+        use std::process::Command;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        const RPC_URLS: [&str; 2] = [
+            "https://s.altnet.rippletest.net:51234/",
+            "https://testnet.xrpl-labs.com/",
+        ];
+        const FAUCET_URLS: [&str; 1] = ["https://faucet.altnet.rippletest.net/accounts"];
+        const FEE_DROPS: u32 = 100;
+
+        let find_json_value_start = |json: &str, key: &str| -> Option<usize> {
+            let needle = format!("\"{}\"", key);
+            let mut search_from = 0;
+            while let Some(rel_idx) = json[search_from..].find(&needle) {
+                let after_key = search_from + rel_idx + needle.len();
+                let rest = &json[after_key..];
+                let trimmed = rest.trim_start();
+                if let Some(after_colon) = trimmed.strip_prefix(':') {
+                    let val = after_colon.trim_start();
+                    let offset = json.len() - val.len();
+                    return Some(offset);
+                }
+                search_from = after_key;
+            }
+            None
+        };
+
+        let extract_json_str = |json: &str, key: &str| -> Option<String> {
+            let start = find_json_value_start(json, key)?;
+            let rest = json[start..].strip_prefix('"')?;
+            let end = rest.find('"')?;
+            Some(rest[..end].to_string())
+        };
+
+        let extract_json_u64 = |json: &str, key: &str| -> Option<u64> {
+            let start = find_json_value_start(json, key)?;
+            let val_str = &json[start..];
+            let digits_len = val_str.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len == 0 {
+                return None;
+            }
+            val_str[..digits_len].parse::<u64>().ok()
+        };
+
+        let extract_json_bool = |json: &str, key: &str| -> Option<bool> {
+            let start = find_json_value_start(json, key)?;
+            let val_str = &json[start..];
+            if val_str.starts_with("true") {
+                Some(true)
+            } else if val_str.starts_with("false") {
+                Some(false)
+            } else {
+                None
+            }
+        };
+
+        let extract_all_json_u32 = |json: &str, key: &str| -> Vec<u32> {
+            let needle = format!("\"{}\"", key);
+            let mut results = Vec::new();
+            let mut search_from = 0;
+            while let Some(rel_idx) = json[search_from..].find(&needle) {
+                let after_key = search_from + rel_idx + needle.len();
+                let trimmed = json[after_key..].trim_start();
+                if let Some(after_colon) = trimmed.strip_prefix(':') {
+                    let val_str = after_colon.trim_start();
+                    let digits_len = val_str.bytes().take_while(|b| b.is_ascii_digit()).count();
+                    if digits_len > 0 {
+                        if let Ok(v) = val_str[..digits_len].parse::<u32>() {
+                            results.push(v);
+                        }
+                    }
+                }
+                search_from = after_key;
+            }
+            results
+        };
+
+        let post_json_with_retry = |urls: &[&str], body: &str| -> String {
+            let mut last_err = String::new();
+            for attempt in 1..=5 {
+                for url in urls {
+                    let out = Command::new("curl")
+                        .args([
+                            "-4",
+                            "-sS",
+                            "--connect-timeout",
+                            "10",
+                            "-m",
+                            "30",
+                            "-X",
+                            "POST",
+                            url,
+                            "-H",
+                            "Content-Type: application/json",
+                            "-d",
+                            body,
+                        ])
+                        .output()
+                        .expect("Failed to execute curl");
+                    if out.status.success() {
+                        let resp = String::from_utf8_lossy(&out.stdout).to_string();
+                        if resp.trim_start().starts_with('{') {
+                            return resp;
+                        }
+                        last_err = format!(
+                            "POST {} returned non-JSON response (attempt {}): {}",
+                            url, attempt, resp
+                        );
+                    } else {
+                        last_err = format!(
+                            "curl POST {} failed (attempt {}, status={}): {}",
+                            url,
+                            attempt,
+                            out.status,
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        );
+                    }
+                }
+                if attempt < 5 {
+                    eprintln!("Retrying HTTP POST after transient error: {}", last_err);
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            }
+            panic!("All HTTP POST attempts failed: {}", last_err);
+        };
+
+        let get_account_info = |addr: &RippleAddress| -> String {
+            let body = format!(
+                r#"{{"method":"account_info","params":[{{"account":"{}","ledger_index":"validated"}}]}}"#,
+                addr
+            );
+            post_json_with_retry(&RPC_URLS, &body)
+        };
+
+        let get_ticket_objects = |addr: &RippleAddress| -> String {
+            let body = format!(
+                r#"{{"method":"account_objects","params":[{{"account":"{}","type":"ticket","ledger_index":"validated"}}]}}"#,
+                addr
+            );
+            post_json_with_retry(&RPC_URLS, &body)
+        };
+
+        let submit_blob = |tx_blob: &str| -> String {
+            let body = format!(
+                r#"{{"method":"submit","params":[{{"tx_blob":"{}"}}]}}"#,
+                tx_blob
+            );
+            post_json_with_retry(&RPC_URLS, &body)
+        };
+
+        let get_tx = |txid: &str| -> String {
+            let body = format!(
+                r#"{{"method":"tx","params":[{{"transaction":"{}","binary":false}}]}}"#,
+                txid
+            );
+            post_json_with_retry(&RPC_URLS, &body)
+        };
+
+        let wait_for_account_info = |label: &str,
+                                     addr: &RippleAddress,
+                                     min_ledger: u64|
+         -> (u32, u64, u64) {
+            for _ in 0..35 {
+                let resp = get_account_info(addr);
+                let status_ok = extract_json_str(&resp, "status").as_deref() == Some("success");
+                let validated = extract_json_bool(&resp, "validated") == Some(true);
+                let ledger_index = extract_json_u64(&resp, "ledger_index");
+                let seq = extract_json_u64(&resp, "Sequence").and_then(|v| u32::try_from(v).ok());
+                let bal = extract_json_str(&resp, "Balance").and_then(|s| s.parse::<u64>().ok());
+                if status_ok && validated {
+                    if let (Some(seq), Some(bal), Some(li)) = (seq, bal, ledger_index) {
+                        if li >= min_ledger && bal > 0 {
+                            return (seq, bal, li);
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            panic!(
+                "Timed out waiting for validated account_info for {} ({}) at ledger >= {}",
+                label, addr, min_ledger
+            );
+        };
+
+        let wait_for_tickets = |addr: &RippleAddress, min_ledger: u64| -> (Vec<u32>, u64) {
+            for _ in 0..25 {
+                let resp = get_ticket_objects(addr);
+                let status_ok = extract_json_str(&resp, "status").as_deref() == Some("success");
+                let validated = extract_json_bool(&resp, "validated") == Some(true);
+                let ledger_index = extract_json_u64(&resp, "ledger_index");
+                if status_ok && validated {
+                    if let Some(li) = ledger_index {
+                        if li >= min_ledger {
+                            let mut tickets = extract_all_json_u32(&resp, "TicketSequence");
+                            tickets.sort_unstable();
+                            return (tickets, li);
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            panic!(
+                "Timed out waiting for validated account_objects(ticket) for {} at ledger >= {}",
+                addr, min_ledger
+            );
+        };
+
+        let wait_for_tx_validated = |label: &str, txid: &str| -> u64 {
+            for _ in 0..35 {
+                let resp = get_tx(txid);
+                if extract_json_bool(&resp, "validated") == Some(true) {
+                    let tx_result = extract_json_str(&resp, "TransactionResult");
+                    assert_eq!(
+                        tx_result.as_deref(),
+                        Some("tesSUCCESS"),
+                        "{} txid={} validated with unexpected result: {}",
+                        label,
+                        txid,
+                        resp
+                    );
+                    let ledger_index = extract_json_u64(&resp, "ledger_index")
+                        .or_else(|| extract_json_u64(&resp, "inLedger"))
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "Missing ledger_index in validated tx response for {}: {}",
+                                txid, resp
+                            )
+                        });
+                    return ledger_index;
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            panic!("Timed out waiting for {} txid={} to validate", label, txid);
+        };
+
+        // Generate 2 fresh ephemeral secp256k1 accounts (never log private keys or seeds).
+        let derive_ephemeral_key = |domain: &[u8]| -> (SecretKey, [u8; 33], RippleAddress) {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("System clock before UNIX_EPOCH")
+                .as_nanos();
+            let pid = std::process::id();
+            let mut nonce: u64 = 0;
+            loop {
+                let mut preimage = Vec::with_capacity(domain.len() + 16 + 4 + 8);
+                preimage.extend_from_slice(domain);
+                preimage.extend_from_slice(&nanos.to_be_bytes());
+                preimage.extend_from_slice(&pid.to_be_bytes());
+                preimage.extend_from_slice(&nonce.to_be_bytes());
+                let seed = sha256(&preimage);
+                if let Ok(sk) = SecretKey::parse(&seed) {
+                    let pk = RipplePublicKey::from_secret_key(&sk);
+                    let addr = pk.to_address(&RippleFormat::Standard).unwrap();
+                    let pk_bytes: [u8; 33] = pk.serialize().try_into().unwrap();
+                    return (sk, pk_bytes, addr);
+                }
+                nonce += 1;
+            }
+        };
+
+        let (sk_sender, pk_sender, addr_sender) =
+            derive_ephemeral_key(b"anychain-ripple-testnet-ticket-sender-v1");
+        let (_sk_receiver, _pk_receiver, addr_receiver) =
+            derive_ephemeral_key(b"anychain-ripple-testnet-ticket-receiver-v1");
+        let receiver_hash160 = addr_receiver.to_hash160().unwrap();
+
+        println!("Sender Address:   {}", addr_sender);
+        println!("Receiver Address: {}", addr_receiver);
+
+        // Fund both fresh accounts via XRPL Testnet Faucet (with retries on transient errors).
+        for (label, addr) in [("sender", &addr_sender), ("receiver", &addr_receiver)] {
+            let body = format!(r#"{{"destination":"{}"}}"#, addr);
+            let mut last_resp = String::new();
+            let mut funded = false;
+            for attempt in 1..=5 {
+                let faucet_resp = post_json_with_retry(&FAUCET_URLS, &body);
+                if !faucet_resp.contains("\"error\"") {
+                    println!("Requested faucet funding for {} ({})", label, addr);
+                    funded = true;
+                    break;
+                }
+                last_resp = faucet_resp;
+                if attempt < 5 {
+                    eprintln!(
+                        "Faucet returned error for {} (attempt {}), retrying: {}",
+                        label, attempt, last_resp
+                    );
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            }
+            assert!(
+                funded,
+                "Faucet funding failed for {} ({}) after retries: {}",
+                label, addr, last_resp
+            );
+        }
+
+        let (seq_before, sender_bal_before, _) = wait_for_account_info("sender", &addr_sender, 0);
+        let (receiver_seq_before, receiver_bal_before, _) =
+            wait_for_account_info("receiver", &addr_receiver, 0);
+        println!(
+            "Initial sender:   Sequence={}, Balance={} drops",
+            seq_before, sender_bal_before
+        );
+        println!(
+            "Initial receiver: Sequence={}, Balance={} drops",
+            receiver_seq_before, receiver_bal_before
+        );
+
+        // Step A: TicketCreate (N = 3 tickets)
+        let ticket_create_params = RippleTransactionParameters::new_ticket_create(
+            FEE_DROPS,
+            seq_before,
+            3,
+            vec!["anychain-ticket-create".to_string()],
+            pk_sender,
+        );
+        let mut ticket_create_tx = RippleTransaction::new(&ticket_create_params).unwrap();
+        let (_, ticket_create_signed_bytes) = sign_tx(&mut ticket_create_tx, &sk_sender);
+        let ticket_create_decoded =
+            RippleTransaction::from_bytes(&ticket_create_signed_bytes).unwrap();
+        assert_eq!(ticket_create_decoded, ticket_create_tx);
+        assert_eq!(
+            ticket_create_decoded.params.transaction_type,
+            RippleTransactionType::TicketCreate
+        );
+        assert_eq!(ticket_create_decoded.params.sequence, seq_before);
+        assert_eq!(ticket_create_decoded.params.ticket_count, Some(3));
+        assert_eq!(ticket_create_decoded.params.ticket_sequence, None);
+
+        let ticket_create_blob = hex::encode(&ticket_create_signed_bytes).to_uppercase();
+        let ticket_create_txid = ticket_create_tx.to_transaction_id().unwrap().to_string();
+        let ticket_create_submit_resp = submit_blob(&ticket_create_blob);
+        let ticket_create_engine = extract_json_str(&ticket_create_submit_resp, "engine_result");
+        println!(
+            "Step A TicketCreate submit txid={} engine_result={:?}",
+            ticket_create_txid, ticket_create_engine
+        );
+        assert!(
+            matches!(
+                ticket_create_engine.as_deref(),
+                Some("tesSUCCESS") | Some("terQUEUED")
+            ),
+            "TicketCreate submit failed: {}",
+            ticket_create_submit_resp
+        );
+
+        let ticket_create_ledger = wait_for_tx_validated("TicketCreate", &ticket_create_txid);
+        println!(
+            "Step A TicketCreate validated: txid={} ledger={}",
+            ticket_create_txid, ticket_create_ledger
+        );
+
+        let expected_seq_after_create = seq_before + 4;
+        let expected_tickets = vec![seq_before + 1, seq_before + 2, seq_before + 3];
+
+        let (seq_after_create, _, _) =
+            wait_for_account_info("sender", &addr_sender, ticket_create_ledger);
+        assert_eq!(
+            seq_after_create, expected_seq_after_create,
+            "Sender Sequence should advance by N+1 (3+1=4) after TicketCreate"
+        );
+
+        let (created_tickets, tickets_ledger) =
+            wait_for_tickets(&addr_sender, ticket_create_ledger);
+        println!(
+            "Step A verified: sender Sequence={}, tickets={:?} (ledger={})",
+            seq_after_create, created_tickets, tickets_ledger
+        );
+        assert_eq!(
+            created_tickets, expected_tickets,
+            "account_objects(type=ticket) must contain [seq_before+1, seq_before+2, seq_before+3]"
+        );
+
+        // Step B: Build & sign 3 native XRP payments OUT OF ORDER using the 3 tickets
+        let payment_specs = [
+            (seq_before + 3, 1_000_000u64, 301u32),
+            (seq_before + 1, 1_500_000u64, 302u32),
+            (seq_before + 2, 2_000_000u64, 303u32),
+        ];
+
+        let mut prepared_payments = Vec::with_capacity(payment_specs.len());
+        for (ticket_seq, amount, tag) in payment_specs {
+            let params = RippleTransactionParameters::new_xrp_payment(
+                receiver_hash160,
+                FEE_DROPS,
+                0,
+                tag,
+                amount,
+                vec![format!("anychain-ticket-payment-{}", tag)],
+                pk_sender,
+            )
+            .with_ticket_sequence(ticket_seq);
+
+            let mut tx = RippleTransaction::new(&params).unwrap();
+            let (_, signed_bytes) = sign_tx(&mut tx, &sk_sender);
+            let decoded = RippleTransaction::from_bytes(&signed_bytes).unwrap();
+            assert_eq!(decoded, tx);
+            assert_eq!(decoded.params.sequence, 0);
+            assert_eq!(decoded.params.ticket_sequence, Some(ticket_seq));
+            assert_eq!(decoded.params.destination_tag, tag);
+            assert_eq!(decoded.params.amount, amount);
+
+            let blob = hex::encode(&signed_bytes).to_uppercase();
+            let txid = tx.to_transaction_id().unwrap().to_string();
+            prepared_payments.push((ticket_seq, amount, tag, txid, blob));
+        }
+
+        // Submit ALL 3 payments back-to-back WITHOUT sleeping between them.
+        for (ticket_seq, amount, tag, txid, blob) in &prepared_payments {
+            let resp = submit_blob(blob);
+            let engine = extract_json_str(&resp, "engine_result");
+            println!(
+                "Step B submit Payment ticket={} amount={} tag={} txid={} engine_result={:?}",
+                ticket_seq, amount, tag, txid, engine
+            );
+            assert!(
+                matches!(engine.as_deref(), Some("tesSUCCESS") | Some("terQUEUED")),
+                "TicketSequence={} payment submit failed: {}",
+                ticket_seq,
+                resp
+            );
+        }
+
+        // Poll tx RPC until all 3 payments are validated with tesSUCCESS.
+        let mut max_payment_ledger = ticket_create_ledger;
+        for (ticket_seq, amount, tag, txid, _) in &prepared_payments {
+            let label = format!("Payment(ticket={}, tag={})", ticket_seq, tag);
+            let ledger = wait_for_tx_validated(&label, txid);
+            println!(
+                "Step B validated: ticket={} amount={} tag={} txid={} ledger={}",
+                ticket_seq, amount, tag, txid, ledger
+            );
+            if ledger > max_payment_ledger {
+                max_payment_ledger = ledger;
+            }
+        }
+
+        // Step C: Post-state verification
+        let (seq_after_payments, sender_bal_after, sender_final_ledger) =
+            wait_for_account_info("sender", &addr_sender, max_payment_ledger);
+        let (_, receiver_bal_after, receiver_final_ledger) =
+            wait_for_account_info("receiver", &addr_receiver, max_payment_ledger);
+        let (remaining_tickets, final_tickets_ledger) =
+            wait_for_tickets(&addr_sender, max_payment_ledger);
+
+        println!(
+            "Step C final sender (ledger={}):   Sequence={}, Balance={} drops",
+            sender_final_ledger, seq_after_payments, sender_bal_after
+        );
+        println!(
+            "Step C final receiver (ledger={}): Balance={} drops (delta=+{} drops)",
+            receiver_final_ledger,
+            receiver_bal_after,
+            receiver_bal_after.saturating_sub(receiver_bal_before)
+        );
+        println!(
+            "Step C remaining tickets (ledger={}): {:?}",
+            final_tickets_ledger, remaining_tickets
+        );
+
+        assert_eq!(
+            seq_after_payments, expected_seq_after_create,
+            "Sender Sequence must remain unchanged after TicketSequence payments"
+        );
+        assert_eq!(
+            receiver_bal_after,
+            receiver_bal_before + 4_500_000,
+            "Receiver balance must increase by exactly 4_500_000 drops (4.5 XRP)"
+        );
+        for used_ticket in &expected_tickets {
+            assert!(
+                !remaining_tickets.contains(used_ticket),
+                "Consumed ticket {} should no longer exist in account_objects",
+                used_ticket
+            );
+        }
+    }
 }
