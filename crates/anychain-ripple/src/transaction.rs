@@ -24,6 +24,12 @@ pub const RLUSD_TESTNET_ISSUER: &str = "rQhWct2fv4Vc4KRjRgMrxa8xPN9Zx9iLKV";
 /// Default decimal places used for XRPL issued currencies (e.g., RLUSD) when decoding from binary.
 pub const DEFAULT_TOKEN_DECIMALS: u8 = 6;
 
+/// Minimum number of tickets that can be created in a single `TicketCreate` transaction (XRPL protocol rule).
+pub const MIN_TICKET_COUNT: u32 = 1;
+
+/// Maximum number of tickets that can be created in a single `TicketCreate` transaction (XRPL protocol rule).
+pub const MAX_TICKET_COUNT: u32 = 250;
+
 /// Common XRPL TrustSet transaction flags.
 pub mod trust_set_flags {
     /// Authorize the other party to hold currency issued by this account.
@@ -489,6 +495,8 @@ pub enum RippleTransactionType {
     /// Standard `Payment` transaction (`TransactionType = 0`).
     #[default]
     Payment,
+    /// `TicketCreate` transaction (`TransactionType = 10`) to reserve sequence numbers as tickets.
+    TicketCreate,
     /// `TrustSet` transaction (`TransactionType = 20`) to create or modify a trust line.
     TrustSet,
 }
@@ -506,6 +514,11 @@ pub struct RippleTransactionParameters {
     pub flags: Option<u32>,
     pub quality_in: Option<u32>,
     pub quality_out: Option<u32>,
+    /// Number of tickets to create (`1..=250`), required for `TicketCreate` transactions.
+    pub ticket_count: Option<u32>,
+    /// Pre-allocated ticket sequence number (`> 0`) to consume instead of `sequence`.
+    /// Per XRPL protocol, `sequence` MUST be `0` when `ticket_sequence` is `Some`.
+    pub ticket_sequence: Option<u32>,
     pub memos: Vec<String>,
     pub public_key: [u8; 33],
 }
@@ -533,6 +546,8 @@ impl RippleTransactionParameters {
             flags: None,
             quality_in: None,
             quality_out: None,
+            ticket_count: None,
+            ticket_sequence: None,
             memos,
             public_key,
         }
@@ -561,6 +576,8 @@ impl RippleTransactionParameters {
             flags: None,
             quality_in: None,
             quality_out: None,
+            ticket_count: None,
+            ticket_sequence: None,
             memos,
             public_key,
         }
@@ -589,9 +606,109 @@ impl RippleTransactionParameters {
             flags,
             quality_in: None,
             quality_out: None,
+            ticket_count: None,
+            ticket_sequence: None,
             memos,
             public_key,
         }
+    }
+
+    /// Creates parameters for a `TicketCreate` transaction (`TransactionType = 10`),
+    /// reserving `ticket_count` future sequence numbers (`1..=250`) as Tickets.
+    ///
+    /// By default this uses the normal account `sequence`. To execute `TicketCreate` using
+    /// an existing Ticket instead (permitted by XRPL), chain [`.with_ticket_sequence(ts)`](Self::with_ticket_sequence).
+    pub fn new_ticket_create(
+        fee: u32,
+        sequence: u32,
+        ticket_count: u32,
+        memos: Vec<String>,
+        public_key: [u8; 33],
+    ) -> Self {
+        Self {
+            transaction_type: RippleTransactionType::TicketCreate,
+            destination: [0u8; 20],
+            fee,
+            sequence,
+            destination_tag: 0,
+            amount: 0,
+            token: None,
+            send_max: None,
+            flags: None,
+            quality_in: None,
+            quality_out: None,
+            ticket_count: Some(ticket_count),
+            ticket_sequence: None,
+            memos,
+            public_key,
+        }
+    }
+
+    /// Configures this transaction to consume the specified XRPL Ticket (`TicketSequence`)
+    /// instead of a standard account `Sequence`.
+    ///
+    /// Sets `sequence = 0` and `ticket_sequence = Some(ticket_sequence)` as required by the
+    /// XRPL protocol specification. `ticket_sequence` must be `> 0` (validated when creating
+    /// or serializing a [`RippleTransaction`]).
+    pub fn with_ticket_sequence(mut self, ticket_sequence: u32) -> Self {
+        self.sequence = 0;
+        self.ticket_sequence = Some(ticket_sequence);
+        self
+    }
+
+    /// Validates XRPL protocol invariants for these transaction parameters.
+    pub fn validate(&self) -> Result<(), TransactionError> {
+        if let Some(ticket_seq) = self.ticket_sequence {
+            if ticket_seq == 0 {
+                return Err(TransactionError::Message(
+                    "TicketSequence must be greater than 0".to_string(),
+                ));
+            }
+            if self.sequence != 0 {
+                return Err(TransactionError::Message(format!(
+                    "Sequence must be 0 when TicketSequence ({}) is set, got {}",
+                    ticket_seq, self.sequence
+                )));
+            }
+        }
+
+        match self.transaction_type {
+            RippleTransactionType::TicketCreate => {
+                let count = self.ticket_count.ok_or_else(|| {
+                    TransactionError::Message(format!(
+                        "TicketCreate transaction requires ticket_count in {}..={}",
+                        MIN_TICKET_COUNT, MAX_TICKET_COUNT
+                    ))
+                })?;
+                if !(MIN_TICKET_COUNT..=MAX_TICKET_COUNT).contains(&count) {
+                    return Err(TransactionError::Message(format!(
+                        "TicketCreate ticket_count must be between {} and {}, got {}",
+                        MIN_TICKET_COUNT, MAX_TICKET_COUNT, count
+                    )));
+                }
+            }
+            RippleTransactionType::Payment => {
+                if self.ticket_count.is_some() {
+                    return Err(TransactionError::Message(
+                        "ticket_count is only valid for TicketCreate transactions".to_string(),
+                    ));
+                }
+            }
+            RippleTransactionType::TrustSet => {
+                if self.ticket_count.is_some() {
+                    return Err(TransactionError::Message(
+                        "ticket_count is only valid for TicketCreate transactions".to_string(),
+                    ));
+                }
+                if self.token.is_none() {
+                    return Err(TransactionError::Message(
+                        "TrustSet transaction requires a token (LimitAmount)".to_string(),
+                    ));
+                }
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -609,6 +726,7 @@ impl Transaction for RippleTransaction {
     type TransactionId = RippleTransactionId;
 
     fn new(parameters: &Self::TransactionParameters) -> Result<Self, TransactionError> {
+        parameters.validate()?;
         Ok(Self {
             params: parameters.clone(),
             signature: None,
@@ -622,6 +740,7 @@ impl Transaction for RippleTransaction {
                 rs.len(),
             )));
         }
+        self.params.validate()?;
         self.signature = Some(rs);
         self.to_bytes()
     }
@@ -679,17 +798,21 @@ impl FromStr for RippleTransaction {
 
 impl fmt::Display for RippleTransaction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", hex::encode(self.to_bytes().unwrap()))
+        let bytes = self.to_bytes().map_err(|_| fmt::Error)?;
+        write!(f, "{}", hex::encode(bytes))
     }
 }
 
 impl RippleTransaction {
     fn to_st(&self) -> Result<SerializedType, TransactionError> {
+        self.params.validate()?;
+
         let mut account_id = [0u8; 20];
         account_id.copy_from_slice(&hash160(&self.params.public_key));
 
         let tx_type_val = match self.params.transaction_type {
             RippleTransactionType::Payment => 0,
+            RippleTransactionType::TicketCreate => 10,
             RippleTransactionType::TrustSet => 20,
         };
 
@@ -727,6 +850,13 @@ impl RippleTransaction {
             });
         }
 
+        if let Some(ticket_seq) = self.params.ticket_sequence {
+            members.push(SerializedType::Uint32 {
+                field_value: 41,
+                value: ticket_seq,
+            });
+        }
+
         match self.params.transaction_type {
             RippleTransactionType::Payment => {
                 let dest = SerializedType::Account {
@@ -761,6 +891,18 @@ impl RippleTransaction {
                         value: sm_val,
                     });
                 }
+            }
+            RippleTransactionType::TicketCreate => {
+                let ticket_count = self.params.ticket_count.ok_or_else(|| {
+                    TransactionError::Message(format!(
+                        "TicketCreate transaction requires ticket_count in {}..={}",
+                        MIN_TICKET_COUNT, MAX_TICKET_COUNT
+                    ))
+                })?;
+                members.push(SerializedType::Uint32 {
+                    field_value: 40,
+                    value: ticket_count,
+                });
             }
             RippleTransactionType::TrustSet => {
                 let token = self.params.token.as_ref().ok_or_else(|| {
@@ -845,10 +987,12 @@ impl RippleTransaction {
     fn from_st(st: &SerializedType) -> Result<Self, TransactionError> {
         if let SerializedType::Object { members, .. } = st {
             let mut transaction_type = RippleTransactionType::Payment;
+            let mut has_transaction_type = false;
             let mut source = [0u8; 20];
             let mut destination = [0u8; 20];
             let mut fee = 0;
             let mut sequence = 0;
+            let mut has_sequence = false;
             let mut destination_tag = 0;
             let mut amount = 0;
             let mut token: Option<RippleToken> = None;
@@ -856,6 +1000,8 @@ impl RippleTransaction {
             let mut flags: Option<u32> = None;
             let mut quality_in: Option<u32> = None;
             let mut quality_out: Option<u32> = None;
+            let mut ticket_count: Option<u32> = None;
+            let mut ticket_sequence: Option<u32> = None;
             let mut memos = vec![];
             let mut public_key = [0u8; 33];
             let mut signature: Option<Vec<u8>> = None;
@@ -1032,12 +1178,17 @@ impl RippleTransaction {
                             flags = Some(*value);
                         } else if *field_value == 4 {
                             sequence = *value;
+                            has_sequence = true;
                         } else if *field_value == 14 {
                             destination_tag = *value;
                         } else if *field_value == 20 {
                             quality_in = Some(*value);
                         } else if *field_value == 21 {
                             quality_out = Some(*value);
+                        } else if *field_value == 40 {
+                            ticket_count = Some(*value);
+                        } else if *field_value == 41 {
+                            ticket_sequence = Some(*value);
                         } else {
                             return Err(TransactionError::Message(format!(
                                 "Invalid field value {} for serialized type 'integer'",
@@ -1047,8 +1198,10 @@ impl RippleTransaction {
                     }
                     SerializedType::Uint16 { field_value, value } => {
                         if *field_value == 2 {
+                            has_transaction_type = true;
                             transaction_type = match *value {
                                 0 => RippleTransactionType::Payment,
+                                10 => RippleTransactionType::TicketCreate,
                                 20 => RippleTransactionType::TrustSet,
                                 other => {
                                     return Err(TransactionError::Message(format!(
@@ -1066,6 +1219,17 @@ impl RippleTransaction {
                         ))
                     }
                 }
+            }
+
+            if !has_transaction_type {
+                return Err(TransactionError::Message(
+                    "Missing required TransactionType field".to_string(),
+                ));
+            }
+            if !has_sequence {
+                return Err(TransactionError::Message(
+                    "Missing required Sequence field".to_string(),
+                ));
             }
 
             // Enforce that Account(source) matches the signer public key hash.
@@ -1090,6 +1254,8 @@ impl RippleTransaction {
                 flags,
                 quality_in,
                 quality_out,
+                ticket_count,
+                ticket_sequence,
                 memos,
                 public_key,
             })?;
@@ -1579,11 +1745,15 @@ mod tests {
     use crate::{
         encode_currency_code, trust_set_flags, IssuedAmount, RippleAddress, RippleAmount,
         RippleFormat, RipplePublicKey, RippleToken, RippleTransactionType, DEFAULT_TOKEN_DECIMALS,
-        RLUSD_CURRENCY_CODE, RLUSD_MAINNET_ISSUER, RLUSD_TESTNET_ISSUER,
+        MAX_TICKET_COUNT, MIN_TICKET_COUNT, RLUSD_CURRENCY_CODE, RLUSD_MAINNET_ISSUER,
+        RLUSD_TESTNET_ISSUER,
     };
 
-    use super::{RippleTransaction, RippleTransactionParameters};
-    use anychain_core::{hex, PublicKey, Transaction, TransactionError};
+    use super::{AmountValue, RippleTransaction, RippleTransactionParameters, SerializedType};
+    use anychain_core::{
+        crypto::{hash160, sha512},
+        hex, PublicKey, Transaction, TransactionError,
+    };
     use libsecp256k1::{self, Message, SecretKey};
     use std::str::FromStr;
 
@@ -1857,6 +2027,703 @@ mod tests {
             Some(trust_set_flags::TF_SET_NO_RIPPLE)
         );
         assert_eq!(decoded_tx.signature, Some(sig));
+    }
+
+    fn test_keys() -> (SecretKey, [u8; 33], [u8; 20], [u8; 20]) {
+        let sk_from_bytes = [
+            1u8, 1, 1, 1, 1, 117, 1, 1, 1, 1, 1, 1, 118, 1, 1, 92, 1, 1, 1, 1, 1, 3, 1, 1, 1, 1, 1,
+            1, 1, 1, 1, 1,
+        ];
+        let sk_to_bytes = [
+            1u8, 1, 8, 1, 33, 17, 1, 1, 1, 99, 1, 1, 18, 1, 1, 2, 1, 1, 1, 1, 1, 37, 1, 1, 101, 7,
+            1, 1, 1, 0, 1, 2,
+        ];
+        let sk_from = SecretKey::parse(&sk_from_bytes).unwrap();
+        let sk_to = SecretKey::parse(&sk_to_bytes).unwrap();
+        let pk_from: [u8; 33] = RipplePublicKey::from_secret_key(&sk_from)
+            .serialize()
+            .try_into()
+            .unwrap();
+        let pk_to = RipplePublicKey::from_secret_key(&sk_to);
+        let mut from_account = [0u8; 20];
+        from_account.copy_from_slice(&hash160(&pk_from));
+        let to_account = pk_to
+            .to_address(&RippleFormat::Standard)
+            .unwrap()
+            .to_hash160()
+            .unwrap();
+        (sk_from, pk_from, from_account, to_account)
+    }
+
+    fn sign_tx(tx: &mut RippleTransaction, sk: &SecretKey) -> (Vec<u8>, Vec<u8>) {
+        let digest = tx.to_transaction_id().unwrap().txid;
+        let msg = Message::parse_slice(&digest).unwrap();
+        let sig = libsecp256k1::sign(&msg, sk).0.serialize().to_vec();
+        let signed_bytes = tx.sign(sig.clone(), 0).unwrap();
+        (sig, signed_bytes)
+    }
+
+    #[test]
+    fn test_ticket_create_serialize_sign_decode_roundtrip() {
+        let (sk_from, pk_from, from_account, _) = test_keys();
+
+        let params = RippleTransactionParameters::new_ticket_create(
+            12,
+            248,
+            5,
+            vec!["reserve-tickets".to_string()],
+            pk_from,
+        );
+        let mut tx = RippleTransaction::new(&params).unwrap();
+
+        // Verify exact XRPL canonical binary encoding before signing:
+        // TransactionType (UInt16, field 2) = 10 -> 12 000a
+        // Sequence        (UInt32, field 4) = 248 -> 24 000000f8
+        // TicketCount     (UInt32, field 40) = 5 -> 2028 00000005
+        // Fee             (Amount, field 8) = 12 drops -> 68 400000000000000c
+        // SigningPubKey   (Blob,   field 3) -> 73 21 <33B>
+        // Account         (Acct,   field 1) -> 81 14 <20B>
+        // Memos           (Array,  field 9) -> f9 ea 7c 07 "payment" 7d 0f "reserve-tickets" e1 f1
+        let unsigned_bytes = tx.to_bytes().unwrap();
+        let expected_unsigned_hex = format!(
+            "12000a24000000f820280000000568400000000000000c7321{}8114{}f9ea7c07{}7d0f{}e1f1",
+            hex::encode(pk_from),
+            hex::encode(from_account),
+            hex::encode(b"payment"),
+            hex::encode(b"reserve-tickets"),
+        );
+        assert_eq!(hex::encode(&unsigned_bytes), expected_unsigned_hex);
+
+        // Unsigned round-trip decode
+        let decoded_unsigned = RippleTransaction::from_bytes(&unsigned_bytes).unwrap();
+        assert_eq!(decoded_unsigned, tx);
+        assert_eq!(
+            decoded_unsigned.params.transaction_type,
+            RippleTransactionType::TicketCreate
+        );
+        assert_eq!(decoded_unsigned.params.sequence, 248);
+        assert_eq!(decoded_unsigned.params.ticket_count, Some(5));
+        assert_eq!(decoded_unsigned.params.ticket_sequence, None);
+        assert!(decoded_unsigned.signature.is_none());
+
+        // Verify signing digest ("STX\0" || unsigned_bytes)
+        let signing_digest = tx.to_transaction_id().unwrap().txid;
+        let mut stx_preimage = vec![b'S', b'T', b'X', 0];
+        stx_preimage.extend(&unsigned_bytes);
+        assert_eq!(signing_digest, sha512(&stx_preimage)[..32]);
+
+        // Sign and verify signed transaction ID ("TXN\0" || signed_bytes)
+        let (sig, signed_bytes) = sign_tx(&mut tx, &sk_from);
+        let txid = tx.to_transaction_id().unwrap().txid;
+        let mut txn_preimage = vec![b'T', b'X', b'N', 0];
+        txn_preimage.extend(&signed_bytes);
+        assert_eq!(txid, sha512(&txn_preimage)[..32]);
+        assert_ne!(signing_digest, txid);
+
+        // Signed round-trip decode via from_bytes, lowercase from_str, and uppercase from_str
+        let decoded_from_bytes = RippleTransaction::from_bytes(&signed_bytes).unwrap();
+        let decoded_from_str = RippleTransaction::from_str(&tx.to_string()).unwrap();
+        let decoded_from_upper =
+            RippleTransaction::from_str(&tx.to_string().to_uppercase()).unwrap();
+
+        for decoded in [&decoded_from_bytes, &decoded_from_str, &decoded_from_upper] {
+            assert_eq!(decoded, &tx);
+            assert_eq!(
+                decoded.params.transaction_type,
+                RippleTransactionType::TicketCreate
+            );
+            assert_eq!(decoded.params.fee, 12);
+            assert_eq!(decoded.params.sequence, 248);
+            assert_eq!(decoded.params.ticket_count, Some(5));
+            assert_eq!(decoded.params.ticket_sequence, None);
+            assert_eq!(decoded.params.memos, vec!["reserve-tickets".to_string()]);
+            assert_eq!(decoded.signature, Some(sig.clone()));
+        }
+    }
+
+    #[test]
+    fn test_ticket_create_using_ticket_sequence_roundtrip() {
+        let (sk_from, pk_from, from_account, _) = test_keys();
+
+        // XRPL permits a TicketCreate transaction to itself consume a TicketSequence
+        let params = RippleTransactionParameters::new_ticket_create(12, 999, 10, vec![], pk_from)
+            .with_ticket_sequence(105);
+        assert_eq!(params.sequence, 0);
+        assert_eq!(params.ticket_count, Some(10));
+        assert_eq!(params.ticket_sequence, Some(105));
+
+        let mut tx = RippleTransaction::new(&params).unwrap();
+        let unsigned_bytes = tx.to_bytes().unwrap();
+
+        // Canonical UInt32 ordering: Sequence (4) < TicketCount (40 = 0x28) < TicketSequence (41 = 0x29)
+        let expected_unsigned_hex = format!(
+            "12000a240000000020280000000a20290000006968400000000000000c7321{}8114{}",
+            hex::encode(pk_from),
+            hex::encode(from_account),
+        );
+        assert_eq!(hex::encode(&unsigned_bytes), expected_unsigned_hex);
+
+        let (sig, signed_bytes) = sign_tx(&mut tx, &sk_from);
+        let decoded = RippleTransaction::from_bytes(&signed_bytes).unwrap();
+        assert_eq!(decoded, tx);
+        assert_eq!(
+            decoded.params.transaction_type,
+            RippleTransactionType::TicketCreate
+        );
+        assert_eq!(decoded.params.sequence, 0);
+        assert_eq!(decoded.params.ticket_count, Some(10));
+        assert_eq!(decoded.params.ticket_sequence, Some(105));
+        assert_eq!(decoded.signature, Some(sig));
+    }
+
+    #[test]
+    fn test_ticket_create_count_bounds() {
+        let (sk_from, pk_from, _, to_account) = test_keys();
+
+        // 0 must be rejected
+        let zero_params = RippleTransactionParameters::new_ticket_create(12, 1, 0, vec![], pk_from);
+        assert!(RippleTransaction::new(&zero_params).is_err());
+
+        // 1 (MIN_TICKET_COUNT) must succeed and round-trip
+        let min_params = RippleTransactionParameters::new_ticket_create(
+            12,
+            1,
+            MIN_TICKET_COUNT,
+            vec![],
+            pk_from,
+        );
+        let mut min_tx = RippleTransaction::new(&min_params).unwrap();
+        assert!(hex::encode(min_tx.to_bytes().unwrap()).contains("202800000001"));
+        let (_, signed_min) = sign_tx(&mut min_tx, &sk_from);
+        let decoded_min = RippleTransaction::from_bytes(&signed_min).unwrap();
+        assert_eq!(decoded_min.params.ticket_count, Some(1));
+
+        // 250 (MAX_TICKET_COUNT) must succeed and round-trip
+        let max_params = RippleTransactionParameters::new_ticket_create(
+            12,
+            2,
+            MAX_TICKET_COUNT,
+            vec![],
+            pk_from,
+        );
+        let mut max_tx = RippleTransaction::new(&max_params).unwrap();
+        assert!(hex::encode(max_tx.to_bytes().unwrap()).contains("2028000000fa"));
+        let (_, signed_max) = sign_tx(&mut max_tx, &sk_from);
+        let decoded_max = RippleTransaction::from_bytes(&signed_max).unwrap();
+        assert_eq!(decoded_max.params.ticket_count, Some(250));
+
+        // 251 and u32::MAX must be rejected
+        let over_params =
+            RippleTransactionParameters::new_ticket_create(12, 3, 251, vec![], pk_from);
+        assert!(RippleTransaction::new(&over_params).is_err());
+
+        let u32_max_params =
+            RippleTransactionParameters::new_ticket_create(12, 3, u32::MAX, vec![], pk_from);
+        assert!(RippleTransaction::new(&u32_max_params).is_err());
+
+        // TicketCreate with ticket_count = None must be rejected
+        let mut none_count =
+            RippleTransactionParameters::new_ticket_create(12, 3, 1, vec![], pk_from);
+        none_count.ticket_count = None;
+        assert!(RippleTransaction::new(&none_count).is_err());
+
+        // Payment with ticket_count = Some(...) must be rejected
+        let mut payment_with_count = RippleTransactionParameters::new_xrp_payment(
+            to_account,
+            12,
+            10,
+            0,
+            1_000_000,
+            vec![],
+            pk_from,
+        );
+        payment_with_count.ticket_count = Some(5);
+        assert!(RippleTransaction::new(&payment_with_count).is_err());
+
+        // TrustSet with ticket_count = Some(...) must be rejected
+        let rlusd_token = RippleToken::rlusd_mainnet(DEFAULT_TOKEN_DECIMALS).unwrap();
+        let mut trust_with_count = RippleTransactionParameters::new_trust_set(
+            12,
+            10,
+            1_000_000,
+            rlusd_token,
+            None,
+            vec![],
+            pk_from,
+        );
+        trust_with_count.ticket_count = Some(5);
+        assert!(RippleTransaction::new(&trust_with_count).is_err());
+    }
+
+    #[test]
+    fn test_xrp_payment_with_ticket_sequence_roundtrip() {
+        let (sk_from, pk_from, from_account, to_account) = test_keys();
+
+        let params = RippleTransactionParameters::new_xrp_payment(
+            to_account,
+            500_000,
+            0,
+            50,
+            100_000_000,
+            vec!["ticket-xrp".to_string()],
+            pk_from,
+        )
+        .with_ticket_sequence(39_998_032);
+
+        let mut tx = RippleTransaction::new(&params).unwrap();
+        let unsigned_bytes = tx.to_bytes().unwrap();
+
+        // Canonical order:
+        // TransactionType (1,2) -> 12 0000
+        // Sequence        (2,4) -> 24 00000000
+        // DestinationTag  (2,14)-> 2e 00000032
+        // TicketSequence  (2,41)-> 2029 02625250
+        // Amount          (6,1) -> 61 4000000005f5e100
+        // Fee             (6,8) -> 68 400000000007a120
+        // SigningPubKey   (7,3) -> 73 21 <33B>
+        // Account         (8,1) -> 81 14 <20B>
+        // Destination     (8,3) -> 83 14 <20B>
+        // Memos           (15,9)-> f9 ... f1
+        let expected_unsigned_hex = format!(
+            "12000024000000002e00000032202902625250614000000005f5e10068400000000007a1207321{}8114{}8314{}f9ea7c07{}7d0a{}e1f1",
+            hex::encode(pk_from),
+            hex::encode(from_account),
+            hex::encode(to_account),
+            hex::encode(b"payment"),
+            hex::encode(b"ticket-xrp"),
+        );
+        assert_eq!(hex::encode(&unsigned_bytes), expected_unsigned_hex);
+
+        let digest_a = tx.to_transaction_id().unwrap().txid;
+        let (sig, signed_bytes) = sign_tx(&mut tx, &sk_from);
+        let txid_a = tx.to_transaction_id().unwrap().txid;
+
+        let decoded = RippleTransaction::from_bytes(&signed_bytes).unwrap();
+        let decoded_str = RippleTransaction::from_str(&tx.to_string()).unwrap();
+        assert_eq!(decoded, tx);
+        assert_eq!(decoded_str, tx);
+        assert_eq!(
+            decoded.params.transaction_type,
+            RippleTransactionType::Payment
+        );
+        assert_eq!(decoded.params.sequence, 0);
+        assert_eq!(decoded.params.ticket_sequence, Some(39_998_032));
+        assert_eq!(decoded.params.ticket_count, None);
+        assert_eq!(decoded.params.destination, to_account);
+        assert_eq!(decoded.params.destination_tag, 50);
+        assert_eq!(decoded.params.amount, 100_000_000);
+        assert_eq!(decoded.params.fee, 500_000);
+        assert_eq!(decoded.params.memos, vec!["ticket-xrp".to_string()]);
+        assert_eq!(decoded.signature, Some(sig));
+
+        // A concurrent payment using a different TicketSequence produces distinct signing digest & txid
+        let params_b = RippleTransactionParameters::new_xrp_payment(
+            to_account,
+            500_000,
+            0,
+            50,
+            100_000_000,
+            vec!["ticket-xrp".to_string()],
+            pk_from,
+        )
+        .with_ticket_sequence(39_998_033);
+        let mut tx_b = RippleTransaction::new(&params_b).unwrap();
+        let digest_b = tx_b.to_transaction_id().unwrap().txid;
+        assert_ne!(digest_a, digest_b);
+        let _ = sign_tx(&mut tx_b, &sk_from);
+        let txid_b = tx_b.to_transaction_id().unwrap().txid;
+        assert_ne!(txid_a, txid_b);
+    }
+
+    #[test]
+    fn test_issued_token_payment_with_ticket_sequence_roundtrip() {
+        let (sk_from, pk_from, _, to_account) = test_keys();
+        let rlusd_token = RippleToken::rlusd_mainnet(DEFAULT_TOKEN_DECIMALS).unwrap();
+        let rlusd_amount = 25_750_000;
+
+        let params = RippleTransactionParameters::new_issued_payment(
+            to_account,
+            12,
+            0,
+            42,
+            (rlusd_token.clone(), rlusd_amount),
+            vec!["ticket-rlusd".to_string()],
+            pk_from,
+        )
+        .with_ticket_sequence(102);
+
+        let mut tx = RippleTransaction::new(&params).unwrap();
+        let unsigned_hex = hex::encode(tx.to_bytes().unwrap());
+        assert!(unsigned_hex.starts_with("12000024000000002e0000002a202900000066"));
+
+        let (sig, signed_bytes) = sign_tx(&mut tx, &sk_from);
+        let decoded = RippleTransaction::from_bytes(&signed_bytes).unwrap();
+        let decoded_str = RippleTransaction::from_str(&tx.to_string()).unwrap();
+        assert_eq!(decoded, tx);
+        assert_eq!(decoded_str, tx);
+        assert_eq!(
+            decoded.params.transaction_type,
+            RippleTransactionType::Payment
+        );
+        assert_eq!(decoded.params.sequence, 0);
+        assert_eq!(decoded.params.ticket_sequence, Some(102));
+        assert_eq!(decoded.params.ticket_count, None);
+        assert_eq!(decoded.params.token, Some(rlusd_token));
+        assert_eq!(decoded.params.amount, rlusd_amount);
+        assert_eq!(decoded.params.destination, to_account);
+        assert_eq!(decoded.params.destination_tag, 42);
+        assert_eq!(decoded.params.memos, vec!["ticket-rlusd".to_string()]);
+        assert_eq!(decoded.signature, Some(sig));
+    }
+
+    #[test]
+    fn test_trust_set_with_ticket_sequence_and_canonical_ordering() {
+        let (sk_from, pk_from, from_account, _) = test_keys();
+        let rlusd_token = RippleToken::rlusd_mainnet(DEFAULT_TOKEN_DECIMALS).unwrap();
+        let limit_amount = 1_000_000_000_000_000;
+
+        let mut params = RippleTransactionParameters::new_trust_set(
+            12,
+            101,
+            limit_amount,
+            rlusd_token.clone(),
+            Some(trust_set_flags::TF_SET_NO_RIPPLE),
+            vec![],
+            pk_from,
+        )
+        .with_ticket_sequence(500);
+        params.quality_in = Some(1_000_000_000);
+        params.quality_out = Some(2_000_000_000);
+
+        let mut tx = RippleTransaction::new(&params).unwrap();
+        let unsigned_bytes = tx.to_bytes().unwrap();
+
+        // Canonical order across all UInt32 fields on TrustSet:
+        // TransactionType (1, 2)  = 20          -> 12 0014
+        // Flags           (2, 2)  = 0x00020000  -> 22 00020000
+        // Sequence        (2, 4)  = 0           -> 24 00000000
+        // QualityIn       (2, 20) = 1000000000  -> 2014 3b9aca00
+        // QualityOut      (2, 21) = 2000000000  -> 2015 77359400
+        // TicketSequence  (2, 41) = 500         -> 2029 000001f4
+        // LimitAmount     (6, 3)  = 48-byte IOU -> 63 <48B>
+        // Fee             (6, 8)  = 12          -> 68 400000000000000c
+        // SigningPubKey   (7, 3)  = 33B         -> 73 21 <33B>
+        // Account         (8, 1)  = 20B         -> 81 14 <20B>
+        let expected_limit = rlusd_token
+            .to_issued_amount(limit_amount)
+            .unwrap()
+            .to_bytes();
+        let expected_unsigned_hex = format!(
+            "1200142200020000240000000020143b9aca002015773594002029000001f463{}68400000000000000c7321{}8114{}",
+            hex::encode(expected_limit),
+            hex::encode(pk_from),
+            hex::encode(from_account),
+        );
+        assert_eq!(hex::encode(&unsigned_bytes), expected_unsigned_hex);
+
+        let (sig, signed_bytes) = sign_tx(&mut tx, &sk_from);
+        let decoded = RippleTransaction::from_bytes(&signed_bytes).unwrap();
+        let decoded_str = RippleTransaction::from_str(&tx.to_string()).unwrap();
+        assert_eq!(decoded, tx);
+        assert_eq!(decoded_str, tx);
+        assert_eq!(
+            decoded.params.transaction_type,
+            RippleTransactionType::TrustSet
+        );
+        assert_eq!(decoded.params.sequence, 0);
+        assert_eq!(decoded.params.ticket_sequence, Some(500));
+        assert_eq!(
+            decoded.params.flags,
+            Some(trust_set_flags::TF_SET_NO_RIPPLE)
+        );
+        assert_eq!(decoded.params.quality_in, Some(1_000_000_000));
+        assert_eq!(decoded.params.quality_out, Some(2_000_000_000));
+        assert_eq!(decoded.params.token, Some(rlusd_token));
+        assert_eq!(decoded.params.amount, limit_amount);
+        assert_eq!(decoded.signature, Some(sig));
+    }
+
+    #[test]
+    fn test_ticket_sequence_validation_rejections() {
+        let (_, pk_from, _, to_account) = test_keys();
+        let rlusd_token = RippleToken::rlusd_mainnet(DEFAULT_TOKEN_DECIMALS).unwrap();
+
+        // sequence != 0 with ticket_sequence = Some(ts) must be rejected on Payment
+        let mut payment = RippleTransactionParameters::new_xrp_payment(
+            to_account,
+            12,
+            10,
+            0,
+            1_000_000,
+            vec![],
+            pk_from,
+        );
+        payment.ticket_sequence = Some(25);
+        let err = RippleTransaction::new(&payment).unwrap_err();
+        assert!(matches!(
+            err,
+            TransactionError::Message(msg) if msg.contains("Sequence must be 0")
+        ));
+
+        // sequence != 0 with ticket_sequence = Some(ts) must be rejected on TrustSet
+        let mut trust_set = RippleTransactionParameters::new_trust_set(
+            12,
+            10,
+            1_000_000,
+            rlusd_token,
+            None,
+            vec![],
+            pk_from,
+        );
+        trust_set.ticket_sequence = Some(25);
+        assert!(RippleTransaction::new(&trust_set).is_err());
+
+        // sequence != 0 with ticket_sequence = Some(ts) must be rejected on TicketCreate
+        let mut ticket_create =
+            RippleTransactionParameters::new_ticket_create(12, 10, 5, vec![], pk_from);
+        ticket_create.ticket_sequence = Some(25);
+        assert!(RippleTransaction::new(&ticket_create).is_err());
+
+        // ticket_sequence == Some(0) must be rejected even when sequence == 0
+        let ts_zero = RippleTransactionParameters::new_xrp_payment(
+            to_account,
+            12,
+            0,
+            0,
+            1_000_000,
+            vec![],
+            pk_from,
+        )
+        .with_ticket_sequence(0);
+        let err = RippleTransaction::new(&ts_zero).unwrap_err();
+        assert!(matches!(
+            err,
+            TransactionError::Message(msg) if msg.contains("TicketSequence must be greater than 0")
+        ));
+
+        // Mutating tx.params after construction must also be caught by to_bytes / to_transaction_id / sign
+        let valid_params = RippleTransactionParameters::new_xrp_payment(
+            to_account,
+            12,
+            0,
+            0,
+            1_000_000,
+            vec![],
+            pk_from,
+        )
+        .with_ticket_sequence(77);
+        let mut tx = RippleTransaction::new(&valid_params).unwrap();
+        tx.params.sequence = 1;
+        assert!(tx.to_bytes().is_err());
+        assert!(tx.to_transaction_id().is_err());
+        assert!(tx.sign(vec![0u8; 64], 0).is_err());
+        assert!(tx.signature.is_none());
+    }
+
+    #[test]
+    fn test_from_bytes_rejects_malformed_ticket_blobs() {
+        let (_, pk_from, from_account, to_account) = test_keys();
+
+        let serialize_raw_members = |mut members: Vec<SerializedType>| -> Vec<u8> {
+            let mut st = SerializedType::Object {
+                field_value: 0,
+                members: vec![],
+            };
+            for m in members.drain(..) {
+                st.add(m).unwrap();
+            }
+            st.sort().unwrap();
+            st.serialize().unwrap()
+        };
+
+        let base_common = |tx_type: u16| -> Vec<SerializedType> {
+            vec![
+                SerializedType::Uint16 {
+                    field_value: 2,
+                    value: tx_type,
+                },
+                SerializedType::Account {
+                    field_value: 1,
+                    account_id: from_account,
+                },
+                SerializedType::Amount {
+                    field_value: 8,
+                    value: AmountValue::Xrp(12 | 0x4000_0000_0000_0000),
+                },
+                SerializedType::Blob {
+                    field_value: 3,
+                    buffer: pk_from.to_vec(),
+                },
+            ]
+        };
+
+        // 1. Payment with non-zero Sequence AND TicketSequence
+        let mut m = base_common(0);
+        m.push(SerializedType::Uint32 {
+            field_value: 4,
+            value: 5,
+        });
+        m.push(SerializedType::Uint32 {
+            field_value: 41,
+            value: 10,
+        });
+        m.push(SerializedType::Account {
+            field_value: 3,
+            account_id: to_account,
+        });
+        m.push(SerializedType::Amount {
+            field_value: 1,
+            value: AmountValue::Xrp(1000 | 0x4000_0000_0000_0000),
+        });
+        assert!(RippleTransaction::from_bytes(&serialize_raw_members(m)).is_err());
+
+        // 2. Payment with Sequence = 0 AND TicketSequence = 0
+        let mut m = base_common(0);
+        m.push(SerializedType::Uint32 {
+            field_value: 4,
+            value: 0,
+        });
+        m.push(SerializedType::Uint32 {
+            field_value: 41,
+            value: 0,
+        });
+        m.push(SerializedType::Account {
+            field_value: 3,
+            account_id: to_account,
+        });
+        m.push(SerializedType::Amount {
+            field_value: 1,
+            value: AmountValue::Xrp(1000 | 0x4000_0000_0000_0000),
+        });
+        assert!(RippleTransaction::from_bytes(&serialize_raw_members(m)).is_err());
+
+        // 3. Payment with TicketSequence present but Sequence field omitted
+        let mut m = base_common(0);
+        m.push(SerializedType::Uint32 {
+            field_value: 41,
+            value: 10,
+        });
+        m.push(SerializedType::Account {
+            field_value: 3,
+            account_id: to_account,
+        });
+        m.push(SerializedType::Amount {
+            field_value: 1,
+            value: AmountValue::Xrp(1000 | 0x4000_0000_0000_0000),
+        });
+        let err = RippleTransaction::from_bytes(&serialize_raw_members(m)).unwrap_err();
+        assert!(matches!(
+            err,
+            TransactionError::Message(msg) if msg.contains("Missing required Sequence")
+        ));
+
+        // 4. TicketCreate with TicketCount = 0
+        let mut m = base_common(10);
+        m.push(SerializedType::Uint32 {
+            field_value: 4,
+            value: 1,
+        });
+        m.push(SerializedType::Uint32 {
+            field_value: 40,
+            value: 0,
+        });
+        assert!(RippleTransaction::from_bytes(&serialize_raw_members(m)).is_err());
+
+        // 5. TicketCreate with TicketCount = 251
+        let mut m = base_common(10);
+        m.push(SerializedType::Uint32 {
+            field_value: 4,
+            value: 1,
+        });
+        m.push(SerializedType::Uint32 {
+            field_value: 40,
+            value: 251,
+        });
+        assert!(RippleTransaction::from_bytes(&serialize_raw_members(m)).is_err());
+
+        // 6. TicketCreate missing TicketCount
+        let mut m = base_common(10);
+        m.push(SerializedType::Uint32 {
+            field_value: 4,
+            value: 1,
+        });
+        assert!(RippleTransaction::from_bytes(&serialize_raw_members(m)).is_err());
+
+        // 7. Payment containing TicketCount
+        let mut m = base_common(0);
+        m.push(SerializedType::Uint32 {
+            field_value: 4,
+            value: 1,
+        });
+        m.push(SerializedType::Uint32 {
+            field_value: 40,
+            value: 5,
+        });
+        m.push(SerializedType::Account {
+            field_value: 3,
+            account_id: to_account,
+        });
+        m.push(SerializedType::Amount {
+            field_value: 1,
+            value: AmountValue::Xrp(1000 | 0x4000_0000_0000_0000),
+        });
+        assert!(RippleTransaction::from_bytes(&serialize_raw_members(m)).is_err());
+    }
+
+    #[test]
+    fn test_backwards_compatible_standard_transactions_omit_ticket_fields() {
+        let (_, pk_from, _, to_account) = test_keys();
+        let rlusd_token = RippleToken::rlusd_mainnet(DEFAULT_TOKEN_DECIMALS).unwrap();
+
+        let xrp_params = RippleTransactionParameters::new_xrp_payment(
+            to_account,
+            12,
+            42,
+            7,
+            1_000_000,
+            vec![],
+            pk_from,
+        );
+        let xrp_tx = RippleTransaction::new(&xrp_params).unwrap();
+        let xrp_hex = hex::encode(xrp_tx.to_bytes().unwrap());
+        // Header section before Amount(61) is only TransactionType(12) + Sequence(24) + DestinationTag(2e)
+        assert!(xrp_hex.starts_with("120000240000002a2e0000000761"));
+        let xrp_decoded = RippleTransaction::from_str(&xrp_hex).unwrap();
+        assert_eq!(xrp_decoded.params.ticket_count, None);
+        assert_eq!(xrp_decoded.params.ticket_sequence, None);
+
+        let token_params = RippleTransactionParameters::new_issued_payment(
+            to_account,
+            12,
+            43,
+            8,
+            (rlusd_token.clone(), 5_000_000),
+            vec![],
+            pk_from,
+        );
+        let token_tx = RippleTransaction::new(&token_params).unwrap();
+        let token_hex = hex::encode(token_tx.to_bytes().unwrap());
+        assert!(token_hex.starts_with("120000240000002b2e0000000861"));
+        let token_decoded = RippleTransaction::from_str(&token_hex).unwrap();
+        assert_eq!(token_decoded.params.ticket_count, None);
+        assert_eq!(token_decoded.params.ticket_sequence, None);
+
+        let trust_params = RippleTransactionParameters::new_trust_set(
+            12,
+            44,
+            1_000_000_000,
+            rlusd_token,
+            None,
+            vec![],
+            pk_from,
+        );
+        let trust_tx = RippleTransaction::new(&trust_params).unwrap();
+        let trust_hex = hex::encode(trust_tx.to_bytes().unwrap());
+        // Header section before LimitAmount(63) is only TransactionType(12) + Sequence(24)
+        assert!(trust_hex.starts_with("120014240000002c63"));
+        let trust_decoded = RippleTransaction::from_str(&trust_hex).unwrap();
+        assert_eq!(trust_decoded.params.ticket_count, None);
+        assert_eq!(trust_decoded.params.ticket_sequence, None);
     }
 
     #[test]
