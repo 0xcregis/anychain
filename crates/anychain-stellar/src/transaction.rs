@@ -2333,4 +2333,534 @@ mod tests {
             StellarTransaction::from_bytes(&multi_sig_env.to_xdr(Limits::none()).unwrap()).is_err()
         );
     }
+
+    fn ephemeral_testnet_keypair(domain: &[u8]) -> (SigningKey, StellarAddress) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before unix epoch")
+            .as_nanos();
+        let mut material = Vec::with_capacity(domain.len() + 20);
+        material.extend_from_slice(domain);
+        material.extend_from_slice(&nanos.to_le_bytes());
+        material.extend_from_slice(&std::process::id().to_le_bytes());
+        let seed = sha256(&material);
+        let signing_key = SigningKey::from_bytes(&seed);
+        let addr = StellarAddress::from_array(*signing_key.verifying_key().as_bytes())
+            .expect("valid ed25519 public key");
+        (signing_key, addr)
+    }
+
+    fn curl_get(url: &str) -> Result<String, String> {
+        let output = std::process::Command::new("curl")
+            .args(["-sS", "--max-time", "30", url])
+            .output()
+            .map_err(|e| format!("failed to execute curl GET {}: {}", url, e))?;
+        if !output.status.success() {
+            return Err(format!(
+                "curl GET {} exited with {}: {}",
+                url,
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        String::from_utf8(output.stdout)
+            .map_err(|e| format!("non-UTF8 response from GET {}: {}", url, e))
+    }
+
+    fn curl_post_horizon_tx(horizon_url: &str, tx_base64: &str) -> Result<String, String> {
+        let endpoint = format!("{}/transactions", horizon_url);
+        let form_field = format!("tx={}", tx_base64);
+        let output = std::process::Command::new("curl")
+            .args([
+                "-sS",
+                "--max-time",
+                "30",
+                "-X",
+                "POST",
+                "--data-urlencode",
+                &form_field,
+                &endpoint,
+            ])
+            .output()
+            .map_err(|e| format!("failed to execute curl POST {}: {}", endpoint, e))?;
+        if !output.status.success() {
+            return Err(format!(
+                "curl POST {} exited with {}: {}",
+                endpoint,
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        String::from_utf8(output.stdout)
+            .map_err(|e| format!("non-UTF8 response from POST {}: {}", endpoint, e))
+    }
+
+    fn json_top_level_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+        let bytes = json.as_bytes();
+        let mut i = 0;
+        let mut depth = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'{' | b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' | b']' => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                }
+                b'"' => {
+                    let start = i + 1;
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if i >= bytes.len() {
+                        return None;
+                    }
+                    let token = &json[start..i];
+                    i += 1;
+                    if depth == 1 && token == key {
+                        let mut j = i;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if j < bytes.len() && bytes[j] == b':' {
+                            j += 1;
+                            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                                j += 1;
+                            }
+                            return Some(&json[j..]);
+                        }
+                    }
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        None
+    }
+
+    fn json_get_string<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+        let rest = json_top_level_value(json, key)?;
+        let bytes = rest.as_bytes();
+        if bytes.first().copied() != Some(b'"') {
+            return None;
+        }
+        let mut i = 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                return Some(&rest[1..i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn json_get_bool(json: &str, key: &str) -> Option<bool> {
+        let rest = json_top_level_value(json, key)?;
+        let is_delim = |b: u8| matches!(b, b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t');
+        if let Some(after) = rest.strip_prefix("true") {
+            if after.as_bytes().first().is_none_or(|&b| is_delim(b)) {
+                return Some(true);
+            }
+        }
+        if let Some(after) = rest.strip_prefix("false") {
+            if after.as_bytes().first().is_none_or(|&b| is_delim(b)) {
+                return Some(false);
+            }
+        }
+        None
+    }
+
+    fn json_get_u64(json: &str, key: &str) -> Option<u64> {
+        let rest = json_top_level_value(json, key)?;
+        let digits_len = rest
+            .as_bytes()
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digits_len == 0 {
+            return None;
+        }
+        rest[..digits_len].parse().ok()
+    }
+
+    fn json_get_array_objects<'a>(json: &'a str, key: &str) -> Option<Vec<&'a str>> {
+        let rest = json_top_level_value(json, key)?;
+        let bytes = rest.as_bytes();
+        if bytes.first().copied() != Some(b'[') {
+            return None;
+        }
+        let mut objects = Vec::new();
+        let mut i = 0;
+        let mut arr_depth = 0usize;
+        let mut obj_start: Option<usize> = None;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                b'[' => {
+                    arr_depth += 1;
+                    i += 1;
+                }
+                b'{' => {
+                    if arr_depth == 1 {
+                        obj_start = Some(i);
+                    }
+                    arr_depth += 1;
+                    i += 1;
+                }
+                b'}' => {
+                    arr_depth = arr_depth.saturating_sub(1);
+                    if arr_depth == 1 {
+                        if let Some(start) = obj_start.take() {
+                            objects.push(&rest[start..=i]);
+                        }
+                    }
+                    i += 1;
+                }
+                b']' => {
+                    arr_depth = arr_depth.saturating_sub(1);
+                    if arr_depth == 0 {
+                        return Some(objects);
+                    }
+                    i += 1;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        None
+    }
+
+    fn find_horizon_balance<'a>(
+        account_json: &'a str,
+        asset_type: &str,
+        asset_code: Option<&str>,
+        asset_issuer: Option<&str>,
+    ) -> Option<&'a str> {
+        let balances = json_get_array_objects(account_json, "balances")?;
+        for bal in balances {
+            if json_get_string(bal, "asset_type") != Some(asset_type) {
+                continue;
+            }
+            if let Some(code) = asset_code {
+                if json_get_string(bal, "asset_code") != Some(code) {
+                    continue;
+                }
+            }
+            if let Some(issuer) = asset_issuer {
+                if json_get_string(bal, "asset_issuer") != Some(issuer) {
+                    continue;
+                }
+            }
+            return json_get_string(bal, "balance");
+        }
+        None
+    }
+
+    fn fetch_horizon_account_until<F>(
+        horizon_url: &str,
+        addr: &StellarAddress,
+        description: &str,
+        predicate: F,
+    ) -> (String, i64)
+    where
+        F: Fn(&str, i64) -> bool,
+    {
+        let url = format!("{}/accounts/{}", horizon_url, addr);
+        let mut last_body = String::new();
+        for attempt in 1..=20 {
+            match curl_get(&url) {
+                Ok(body) => {
+                    if let Some(seq_str) = json_get_string(&body, "sequence") {
+                        if let Ok(seq) = seq_str.parse::<i64>() {
+                            if predicate(&body, seq) {
+                                return (body, seq);
+                            }
+                        }
+                    }
+                    last_body = body;
+                }
+                Err(err) => {
+                    last_body = err;
+                }
+            }
+            if attempt < 20 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+        panic!(
+            "timed out waiting for Horizon account {} ({}); last response: {}",
+            addr, description, last_body
+        );
+    }
+
+    fn fund_testnet_account_via_friendbot(horizon_url: &str, addr: &StellarAddress) -> i64 {
+        let friendbot_url = format!("https://friendbot.stellar.org/?addr={}", addr);
+        let mut last_resp = String::new();
+        let mut funded = false;
+        for attempt in 1..=3 {
+            match curl_get(&friendbot_url) {
+                Ok(resp) => {
+                    if json_get_bool(&resp, "successful") == Some(true)
+                        || resp.contains("createAccountAlreadyExist")
+                    {
+                        funded = true;
+                        break;
+                    }
+                    last_resp = resp;
+                }
+                Err(err) => {
+                    last_resp = err;
+                }
+            }
+            if attempt < 3 {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        }
+        assert!(
+            funded,
+            "Friendbot funding failed for {}: {}",
+            addr, last_resp
+        );
+        let (_body, seq) =
+            fetch_horizon_account_until(horizon_url, addr, "initial Friendbot funding", |_, _| {
+                true
+            });
+        seq
+    }
+
+    #[test]
+    #[ignore]
+    fn test_live_testnet_multi_op_batch_transfer() {
+        const HORIZON_TESTNET: &str = "https://horizon-testnet.stellar.org";
+
+        // Generate 3 fresh ephemeral Ed25519 keypairs (never log seeds or private keys).
+        let (sender_key, sender) = ephemeral_testnet_keypair(b"anychain-stellar-testnet-sender");
+        let (issuer_key, issuer) = ephemeral_testnet_keypair(b"anychain-stellar-testnet-issuer");
+        let (_recipient_key, new_recipient) =
+            ephemeral_testnet_keypair(b"anychain-stellar-testnet-new-recipient");
+
+        println!("sender:        {}", sender);
+        println!("issuer:        {}", issuer);
+        println!("new_recipient: {}", new_recipient);
+
+        // Fund sender and issuer via Friendbot; keep new_recipient unactivated.
+        let sender_seq = fund_testnet_account_via_friendbot(HORIZON_TESTNET, &sender);
+        let issuer_seq_initial = fund_testnet_account_via_friendbot(HORIZON_TESTNET, &issuer);
+        println!(
+            "funded accounts: sender_seq={}, issuer_seq_initial={}",
+            sender_seq, issuer_seq_initial
+        );
+
+        // Step A: Batch Tx 1 — 3-op mixed atomic batch from sender (network_id = 1).
+        let ops_batch_1 = vec![
+            StellarOperation::payment(issuer.clone(), 15_000_000),
+            StellarOperation::create_account(new_recipient.clone(), 20_000_000),
+            StellarOperation::change_trust("TEST", issuer.clone(), 1_000_000_000),
+        ];
+        let params_1 = StellarTransactionParameters::new_batch(
+            sender.clone(),
+            ops_batch_1.clone(),
+            300_000,
+            sender_seq,
+            StellarMemo::Text("anychain-batch-1".into()),
+            1,
+        )
+        .expect("valid batch 1 parameters");
+
+        let mut tx_1 = StellarTransaction::new(&params_1).expect("build batch 1 tx");
+        let tx_1_id = tx_1.to_transaction_id().expect("batch 1 txid");
+        let tx_1_expected_hash = hex::encode(&tx_1_id.txid);
+        let sig_1: Ed25519Signature = sender_key.sign(&tx_1_id.txid);
+        let signed_1 = tx_1
+            .sign(sig_1.to_bytes().to_vec(), 0)
+            .expect("sign batch 1 tx");
+        let tx_1_b64 = STANDARD.encode(&signed_1);
+
+        let decoded_1 = StellarTransaction::from_str(&tx_1_b64).expect("roundtrip batch 1");
+        assert!(decoded_1.params.is_batch());
+        assert_eq!(decoded_1.params.operations().unwrap().len(), 3);
+        assert_eq!(decoded_1.params.operations().unwrap(), ops_batch_1);
+        assert_eq!(decoded_1.to_bytes().unwrap(), signed_1);
+
+        let resp_1 =
+            curl_post_horizon_tx(HORIZON_TESTNET, &tx_1_b64).expect("POST batch 1 to Horizon");
+        assert_eq!(
+            json_get_bool(&resp_1, "successful"),
+            Some(true),
+            "Batch Tx 1 was not successful on Horizon: {}",
+            resp_1
+        );
+        assert_eq!(
+            json_get_u64(&resp_1, "operation_count"),
+            Some(3),
+            "Batch Tx 1 unexpected operation_count: {}",
+            resp_1
+        );
+        let tx_1_hash = json_get_string(&resp_1, "hash")
+            .expect("Batch Tx 1 hash missing in Horizon response")
+            .to_string();
+        let tx_1_ledger =
+            json_get_u64(&resp_1, "ledger").expect("Batch Tx 1 ledger missing in Horizon response");
+        assert_eq!(
+            tx_1_hash, tx_1_expected_hash,
+            "Batch Tx 1 local txid hash must match Horizon hash"
+        );
+        println!(
+            "Batch Tx 1 confirmed: hash={}, ledger={}, operation_count=3",
+            tx_1_hash, tx_1_ledger
+        );
+
+        // Step B: Batch Tx 2 — 2-op classic token + native XLM batch from issuer (network_id = 1).
+        let (_issuer_body, issuer_seq) =
+            fetch_horizon_account_until(HORIZON_TESTNET, &issuer, "issuer sequence", |_, seq| {
+                seq >= issuer_seq_initial
+            });
+        let ops_batch_2 = vec![
+            StellarOperation::classic_payment(
+                "TEST".to_string(),
+                issuer.clone(),
+                sender.clone(),
+                50_000_000,
+            ),
+            StellarOperation::payment(new_recipient.clone(), 10_000_000),
+        ];
+        let params_2 = StellarTransactionParameters::new_batch(
+            issuer.clone(),
+            ops_batch_2.clone(),
+            200_000,
+            issuer_seq,
+            StellarMemo::Text("anychain-batch-2".into()),
+            1,
+        )
+        .expect("valid batch 2 parameters");
+
+        let mut tx_2 = StellarTransaction::new(&params_2).expect("build batch 2 tx");
+        let tx_2_id = tx_2.to_transaction_id().expect("batch 2 txid");
+        let tx_2_expected_hash = hex::encode(&tx_2_id.txid);
+        let sig_2: Ed25519Signature = issuer_key.sign(&tx_2_id.txid);
+        let signed_2 = tx_2
+            .sign(sig_2.to_bytes().to_vec(), 0)
+            .expect("sign batch 2 tx");
+        let tx_2_b64 = STANDARD.encode(&signed_2);
+
+        let decoded_2 = StellarTransaction::from_str(&tx_2_b64).expect("roundtrip batch 2");
+        assert!(decoded_2.params.is_batch());
+        assert_eq!(decoded_2.params.operations().unwrap().len(), 2);
+        assert_eq!(decoded_2.params.operations().unwrap(), ops_batch_2);
+        assert_eq!(decoded_2.to_bytes().unwrap(), signed_2);
+
+        let resp_2 =
+            curl_post_horizon_tx(HORIZON_TESTNET, &tx_2_b64).expect("POST batch 2 to Horizon");
+        assert_eq!(
+            json_get_bool(&resp_2, "successful"),
+            Some(true),
+            "Batch Tx 2 was not successful on Horizon: {}",
+            resp_2
+        );
+        assert_eq!(
+            json_get_u64(&resp_2, "operation_count"),
+            Some(2),
+            "Batch Tx 2 unexpected operation_count: {}",
+            resp_2
+        );
+        let tx_2_hash = json_get_string(&resp_2, "hash")
+            .expect("Batch Tx 2 hash missing in Horizon response")
+            .to_string();
+        let tx_2_ledger =
+            json_get_u64(&resp_2, "ledger").expect("Batch Tx 2 ledger missing in Horizon response");
+        assert_eq!(
+            tx_2_hash, tx_2_expected_hash,
+            "Batch Tx 2 local txid hash must match Horizon hash"
+        );
+        println!(
+            "Batch Tx 2 confirmed: hash={}, ledger={}, operation_count=2",
+            tx_2_hash, tx_2_ledger
+        );
+
+        // Step C: Post-state verification on Horizon Testnet.
+        let expected_sender_seq = sender_seq + 1;
+        let (sender_final_body, sender_final_seq) = fetch_horizon_account_until(
+            HORIZON_TESTNET,
+            &sender,
+            "sender post-batch sequence and 5.0 TEST balance",
+            |body, seq| {
+                seq == expected_sender_seq
+                    && find_horizon_balance(
+                        body,
+                        "credit_alphanum4",
+                        Some("TEST"),
+                        Some(issuer.0.as_str()),
+                    ) == Some("5.0000000")
+            },
+        );
+        assert_eq!(sender_final_seq, expected_sender_seq);
+        let sender_test_balance = find_horizon_balance(
+            &sender_final_body,
+            "credit_alphanum4",
+            Some("TEST"),
+            Some(issuer.0.as_str()),
+        );
+        let sender_native_balance = find_horizon_balance(&sender_final_body, "native", None, None);
+        assert_eq!(sender_test_balance, Some("5.0000000"));
+
+        let (recipient_final_body, recipient_final_seq) = fetch_horizon_account_until(
+            HORIZON_TESTNET,
+            &new_recipient,
+            "new_recipient account creation and 3.0 XLM balance",
+            |body, _| find_horizon_balance(body, "native", None, None) == Some("3.0000000"),
+        );
+        let recipient_native_balance =
+            find_horizon_balance(&recipient_final_body, "native", None, None);
+        assert_eq!(recipient_native_balance, Some("3.0000000"));
+
+        let (issuer_final_body, issuer_final_seq) = fetch_horizon_account_until(
+            HORIZON_TESTNET,
+            &issuer,
+            "issuer post-batch sequence",
+            |_, seq| seq == issuer_seq + 1,
+        );
+        let issuer_native_balance = find_horizon_balance(&issuer_final_body, "native", None, None);
+
+        println!(
+            "Verified sender final state: sequence={}, TEST balance={:?}, XLM balance={:?}",
+            sender_final_seq, sender_test_balance, sender_native_balance
+        );
+        println!(
+            "Verified issuer final state: sequence={}, XLM balance={:?}",
+            issuer_final_seq, issuer_native_balance
+        );
+        println!(
+            "Verified new_recipient final state: sequence={}, XLM balance={:?}",
+            recipient_final_seq, recipient_native_balance
+        );
+    }
 }
