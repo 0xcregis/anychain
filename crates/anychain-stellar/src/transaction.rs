@@ -64,6 +64,32 @@ fn validate_asset_code(asset_code: &str) -> Result<(), TransactionError> {
     Ok(())
 }
 
+fn decode_asset_code_bytes(
+    bytes: &[u8],
+    min_len: usize,
+    max_len: usize,
+) -> Result<String, TransactionError> {
+    let len = bytes
+        .iter()
+        .rposition(|&b| b != 0)
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    if len < min_len || len > max_len {
+        return Err(TransactionError::Message(format!(
+            "Invalid asset code length for variant: expected {}..={}, got {}",
+            min_len, max_len, len
+        )));
+    }
+    let raw = &bytes[..len];
+    if !raw.iter().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(TransactionError::Message(
+            "Invalid asset code: must contain only ASCII alphanumeric characters without embedded nulls"
+                .to_string(),
+        ));
+    }
+    String::from_utf8(raw.to_vec()).map_err(|e| TransactionError::Message(e.to_string()))
+}
+
 fn asset_code_4(asset_code: &str, issuer: &StellarAddress) -> Result<AlphaNum4, TransactionError> {
     validate_asset_code(asset_code)?;
     let code =
@@ -423,7 +449,7 @@ impl StellarOperation {
                         has_account: true,
                     }),
                     Asset::CreditAlphanum4(AlphaNum4 { asset_code, issuer }) => {
-                        let asset_code = asset_code.to_string();
+                        let asset_code = decode_asset_code_bytes(&asset_code.0, 1, 4)?;
                         let issuer = StellarAddress::from_account_id(issuer)?;
                         Ok(StellarOperation::TokenTransfer {
                             token: StellarToken::Classic { asset_code, issuer },
@@ -432,7 +458,7 @@ impl StellarOperation {
                         })
                     }
                     Asset::CreditAlphanum12(AlphaNum12 { asset_code, issuer }) => {
-                        let asset_code = asset_code.to_string();
+                        let asset_code = decode_asset_code_bytes(&asset_code.0, 5, 12)?;
                         let issuer = StellarAddress::from_account_id(issuer)?;
                         Ok(StellarOperation::TokenTransfer {
                             token: StellarToken::Classic { asset_code, issuer },
@@ -497,7 +523,7 @@ impl StellarOperation {
                 }
                 match &trust_line.line {
                     ChangeTrustAsset::CreditAlphanum4(AlphaNum4 { asset_code, issuer }) => {
-                        let asset_code = asset_code.to_string();
+                        let asset_code = decode_asset_code_bytes(&asset_code.0, 1, 4)?;
                         let issuer = StellarAddress::from_account_id(issuer)?;
                         Ok(StellarOperation::ChangeTrust(StellarTrustLine {
                             asset_code,
@@ -506,7 +532,7 @@ impl StellarOperation {
                         }))
                     }
                     ChangeTrustAsset::CreditAlphanum12(AlphaNum12 { asset_code, issuer }) => {
-                        let asset_code = asset_code.to_string();
+                        let asset_code = decode_asset_code_bytes(&asset_code.0, 5, 12)?;
                         let issuer = StellarAddress::from_account_id(issuer)?;
                         Ok(StellarOperation::ChangeTrust(StellarTrustLine {
                             asset_code,
@@ -744,6 +770,11 @@ impl StellarTransactionParameters {
     }
 
     fn from_xdr_tx(tx: &Tx, network_id: u8) -> Result<Self, TransactionError> {
+        if tx.fee == 0 {
+            return Err(TransactionError::Message(
+                "Transaction fee must be greater than 0".to_string(),
+            ));
+        }
         if tx.operations.is_empty() {
             return Err(TransactionError::Message(
                 "Transaction must contain at least 1 operation".to_string(),
@@ -773,7 +804,19 @@ impl StellarTransactionParameters {
 
         let mut operations = Vec::with_capacity(tx.operations.len());
         for op in tx.operations.iter() {
+            if op.source_account.is_some() {
+                return Err(TransactionError::Message(
+                    "Per-operation source_account override is not supported".to_string(),
+                ));
+            }
             operations.push(StellarOperation::from_operation_body(&op.body)?);
+        }
+
+        if operations.len() > 1 && operations.iter().any(StellarOperation::is_soroban) {
+            return Err(TransactionError::Message(
+                "Soroban operations cannot be combined in a multi-operation batch transaction"
+                    .to_string(),
+            ));
         }
 
         let (trust_line, token, to, has_account, amount) = if operations.len() == 1 {
@@ -782,7 +825,7 @@ impl StellarTransactionParameters {
             empty_legacy_fields()
         };
 
-        Ok(Self {
+        let params = Self {
             trust_line,
             token,
             from,
@@ -794,7 +837,9 @@ impl StellarTransactionParameters {
             memo,
             network_id,
             operations: Some(operations),
-        })
+        };
+        params.validate()?;
+        Ok(params)
     }
 }
 
@@ -928,7 +973,17 @@ impl Transaction for StellarTransaction {
                     let signatures = if signatures.is_empty() {
                         None
                     } else {
-                        Some(signatures.iter().map(|s| s.signature.0.to_vec()).collect())
+                        let mut decoded_sigs = Vec::with_capacity(signatures.len());
+                        for s in signatures.iter() {
+                            if s.signature.0.len() != 64 {
+                                return Err(TransactionError::Message(format!(
+                                    "Invalid signature length: {}",
+                                    s.signature.0.len()
+                                )));
+                            }
+                            decoded_sigs.push(s.signature.0.to_vec());
+                        }
+                        Some(decoded_sigs)
                     };
                     Ok(Self { params, signatures })
                 }
@@ -2036,5 +2091,246 @@ mod tests {
             signatures: VecM::default(),
         });
         assert!(StellarTransaction::from_bytes(&v0_env.to_xdr(Limits::none()).unwrap()).is_err());
+    }
+
+    #[test]
+    fn test_decode_rejects_per_op_source_account_fee_zero_and_multi_op_soroban() {
+        let from = StellarAddress(ADDR_ALICE.to_string());
+        let to = StellarAddress(ADDR_BOB.to_string());
+        let charlie = StellarAddress(ADDR_CHARLIE.to_string());
+        let pay_body = StellarOperation::payment(to.clone(), 1_000)
+            .to_operation_body(&from)
+            .unwrap();
+
+        let wrap_v1 = |tx: Tx| -> Vec<u8> {
+            TransactionEnvelope::Tx(TransactionV1Envelope {
+                tx,
+                signatures: VecM::default(),
+            })
+            .to_xdr(Limits::none())
+            .unwrap()
+        };
+
+        // 1. Per-operation source_account override rejected (single-op & multi-op)
+        let per_op_src_tx = Tx {
+            source_account: from.to_muxed_account().unwrap(),
+            fee: 200,
+            seq_num: SequenceNumber(2),
+            cond: Preconditions::None,
+            memo: Memo::None,
+            operations: vec![
+                Operation {
+                    source_account: None,
+                    body: pay_body.clone(),
+                },
+                Operation {
+                    source_account: Some(charlie.to_muxed_account().unwrap()),
+                    body: pay_body.clone(),
+                },
+            ]
+            .try_into()
+            .unwrap(),
+            ext: TransactionExt::V0,
+        };
+        let err = StellarTransaction::from_bytes(&wrap_v1(per_op_src_tx.clone())).unwrap_err();
+        assert!(err.to_string().contains("source_account"));
+
+        // Also rejected when wrapped in TransactionSignaturePayload
+        let per_op_payload = TransactionSignaturePayload {
+            network_id: Hash(sha256(MAINNET_NETWORK_ID.as_bytes())),
+            tagged_transaction: TransactionSignaturePayloadTaggedTransaction::Tx(per_op_src_tx),
+        }
+        .to_xdr(Limits::none())
+        .unwrap();
+        assert!(StellarTransaction::from_bytes(&per_op_payload).is_err());
+
+        // 2. fee == 0 rejected on decode
+        let zero_fee_tx = Tx {
+            source_account: from.to_muxed_account().unwrap(),
+            fee: 0,
+            seq_num: SequenceNumber(2),
+            cond: Preconditions::None,
+            memo: Memo::None,
+            operations: vec![Operation {
+                source_account: None,
+                body: pay_body.clone(),
+            }]
+            .try_into()
+            .unwrap(),
+            ext: TransactionExt::V0,
+        };
+        let err = StellarTransaction::from_bytes(&wrap_v1(zero_fee_tx.clone())).unwrap_err();
+        assert!(err.to_string().contains("fee"));
+
+        let zero_fee_payload = TransactionSignaturePayload {
+            network_id: Hash(sha256(MAINNET_NETWORK_ID.as_bytes())),
+            tagged_transaction: TransactionSignaturePayloadTaggedTransaction::Tx(zero_fee_tx),
+        }
+        .to_xdr(Limits::none())
+        .unwrap();
+        assert!(StellarTransaction::from_bytes(&zero_fee_payload).is_err());
+
+        // 3. Multi-op Soroban rejected on decode (CAP-0046 parity)
+        let contract = ContractId(Hash([0x22; 32])).to_string();
+        let soroban_body =
+            StellarOperation::token_transfer(StellarToken::Soroban { contract }, to, 5_000)
+                .to_operation_body(&from)
+                .unwrap();
+        let multi_soroban_tx = Tx {
+            source_account: from.to_muxed_account().unwrap(),
+            fee: 200,
+            seq_num: SequenceNumber(2),
+            cond: Preconditions::None,
+            memo: Memo::None,
+            operations: vec![
+                Operation {
+                    source_account: None,
+                    body: soroban_body,
+                },
+                Operation {
+                    source_account: None,
+                    body: pay_body,
+                },
+            ]
+            .try_into()
+            .unwrap(),
+            ext: TransactionExt::V0,
+        };
+        let err = StellarTransaction::from_bytes(&wrap_v1(multi_soroban_tx)).unwrap_err();
+        assert!(err.to_string().contains("Soroban"));
+    }
+
+    #[test]
+    fn test_decode_rejects_invalid_and_non_canonical_asset_codes() {
+        let from = StellarAddress(ADDR_ALICE.to_string());
+        let to = StellarAddress(ADDR_BOB.to_string());
+        let issuer = StellarAddress(ADDR_ISSUER_USDC.to_string())
+            .to_account_id()
+            .unwrap();
+
+        let wrap_body = |body: OperationBody| -> Vec<u8> {
+            TransactionEnvelope::Tx(TransactionV1Envelope {
+                tx: Tx {
+                    source_account: from.to_muxed_account().unwrap(),
+                    fee: 100,
+                    seq_num: SequenceNumber(2),
+                    cond: Preconditions::None,
+                    memo: Memo::None,
+                    operations: vec![Operation {
+                        source_account: None,
+                        body,
+                    }]
+                    .try_into()
+                    .unwrap(),
+                    ext: TransactionExt::V0,
+                },
+                signatures: VecM::default(),
+            })
+            .to_xdr(Limits::none())
+            .unwrap()
+        };
+
+        let invalid_code4: [[u8; 4]; 3] = [
+            [0, 0, 0, 0],          // empty
+            [b'U', b'S', b'-', 0], // non-alphanumeric
+            [b'A', 0, b'B', 0],    // embedded NUL
+        ];
+        for raw in invalid_code4 {
+            let alpha4 = AlphaNum4 {
+                asset_code: AssetCode4(raw),
+                issuer: issuer.clone(),
+            };
+            let pay_bytes = wrap_body(OperationBody::Payment(PaymentOp {
+                destination: to.to_muxed_account().unwrap(),
+                asset: Asset::CreditAlphanum4(alpha4.clone()),
+                amount: 100,
+            }));
+            assert!(StellarTransaction::from_bytes(&pay_bytes).is_err());
+
+            let trust_bytes = wrap_body(OperationBody::ChangeTrust(ChangeTrustOp {
+                line: ChangeTrustAsset::CreditAlphanum4(alpha4),
+                limit: 100,
+            }));
+            assert!(StellarTransaction::from_bytes(&trust_bytes).is_err());
+        }
+
+        let invalid_code12: [[u8; 12]; 4] = [
+            [0; 12],                                             // empty
+            [b'U', b'S', b'D', b'C', 0, 0, 0, 0, 0, 0, 0, 0], // non-canonical 4-char in Alphanum12
+            [b'A', b'B', b'C', b'D', 0, b'E', 0, 0, 0, 0, 0, 0], // embedded NUL
+            *b"BAD_ASSET_12",                                 // non-alphanumeric
+        ];
+        for raw in invalid_code12 {
+            let alpha12 = AlphaNum12 {
+                asset_code: AssetCode12(raw),
+                issuer: issuer.clone(),
+            };
+            let pay_bytes = wrap_body(OperationBody::Payment(PaymentOp {
+                destination: to.to_muxed_account().unwrap(),
+                asset: Asset::CreditAlphanum12(alpha12.clone()),
+                amount: 100,
+            }));
+            assert!(StellarTransaction::from_bytes(&pay_bytes).is_err());
+
+            let trust_bytes = wrap_body(OperationBody::ChangeTrust(ChangeTrustOp {
+                line: ChangeTrustAsset::CreditAlphanum12(alpha12),
+                limit: 100,
+            }));
+            assert!(StellarTransaction::from_bytes(&trust_bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn test_decode_rejects_non_64_byte_signatures() {
+        let from = StellarAddress(ADDR_ALICE.to_string());
+        let to = StellarAddress(ADDR_BOB.to_string());
+        let params = StellarTransactionParameters::new_single(
+            from.clone(),
+            StellarOperation::payment(to, 1_000),
+            100,
+            1,
+            StellarMemo::None,
+            0,
+        )
+        .unwrap();
+        let tx = params.build_tx().unwrap();
+        let pk = from.to_array().unwrap();
+        let mut hint = [0u8; 4];
+        hint.copy_from_slice(&pk[28..]);
+
+        for bad_len in [0usize, 1, 32, 63] {
+            let env = TransactionEnvelope::Tx(TransactionV1Envelope {
+                tx: tx.clone(),
+                signatures: vec![DecoratedSignature {
+                    hint: SignatureHint(hint),
+                    signature: Signature(BytesM::try_from(vec![0xAB; bad_len]).unwrap()),
+                }]
+                .try_into()
+                .unwrap(),
+            });
+            let bytes = env.to_xdr(Limits::none()).unwrap();
+            let err = StellarTransaction::from_bytes(&bytes).unwrap_err();
+            assert!(err.to_string().contains("Invalid signature length"));
+        }
+
+        // Also reject when 1st signature is 64 bytes and 2nd is malformed
+        let multi_sig_env = TransactionEnvelope::Tx(TransactionV1Envelope {
+            tx,
+            signatures: vec![
+                DecoratedSignature {
+                    hint: SignatureHint(hint),
+                    signature: Signature(BytesM::try_from(dummy_sig()).unwrap()),
+                },
+                DecoratedSignature {
+                    hint: SignatureHint(hint),
+                    signature: Signature(BytesM::try_from(vec![0xCD; 32]).unwrap()),
+                },
+            ]
+            .try_into()
+            .unwrap(),
+        });
+        assert!(
+            StellarTransaction::from_bytes(&multi_sig_env.to_xdr(Limits::none()).unwrap()).is_err()
+        );
     }
 }
