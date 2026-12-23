@@ -6,7 +6,7 @@ members = [
     "crates/anychain-ethereum",
     "crates/anychain-tron",
     "crates/anychain-filecoin",
-    "crates/anychain-polkadot",
+    #"crates/anychain-polkadot",
     "crates/anychain-ripple",
     "crates/anychain-cardano",
     "crates/anychain-stellar",
