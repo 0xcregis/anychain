@@ -753,11 +753,17 @@ impl Transaction for RippleTransaction {
 
         // Deserialize the stream to a SerializedType object, which
         // is then converted to a Ripple Transaction
-        Self::from_st(&SerializedType::deserialize(
-            &mut stream.as_slice(),
-            SerializedTypeID::Object,
-            0,
-        )?)
+        let mut slice = stream.as_slice();
+        let st = SerializedType::deserialize(&mut slice, SerializedTypeID::Object, 0)?;
+
+        if !slice.is_empty() {
+            return Err(TransactionError::Message(format!(
+                "Unexpected {} trailing bytes after transaction",
+                slice.len()
+            )));
+        }
+
+        Self::from_st(&st)
     }
 
     fn to_bytes(&self) -> Result<Vec<u8>, TransactionError> {
@@ -1005,8 +1011,17 @@ impl RippleTransaction {
             let mut memos = vec![];
             let mut public_key = [0u8; 33];
             let mut signature: Option<Vec<u8>> = None;
+            let mut seen_fields: std::collections::HashSet<(SerializedTypeID, u32)> =
+                std::collections::HashSet::new();
 
             for mem in members {
+                if !seen_fields.insert((mem.typ(), mem.val())) {
+                    return Err(TransactionError::Message(format!(
+                        "Duplicate transaction field: type {} field value {}",
+                        mem.typ(),
+                        mem.val(),
+                    )));
+                }
                 match mem {
                     SerializedType::Account {
                         field_value,
@@ -1058,7 +1073,13 @@ impl RippleTransaction {
                         } else if *field_value == 8 {
                             match value {
                                 AmountValue::Xrp(v) => {
-                                    fee = (*v & !0x4000000000000000) as u32;
+                                    let raw_fee = *v & !0x4000000000000000;
+                                    fee = u32::try_from(raw_fee).map_err(|_| {
+                                        TransactionError::Message(format!(
+                                            "Fee {} exceeds u32::MAX",
+                                            raw_fee
+                                        ))
+                                    })?;
                                 }
                                 AmountValue::Issued(_) => {
                                     return Err(TransactionError::Message(
@@ -1292,7 +1313,7 @@ impl fmt::Display for RippleTransactionId {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq, Hash, Clone, Copy)]
 enum SerializedTypeID {
     Uint16 = 1,
     Uint32 = 2,
@@ -1440,28 +1461,38 @@ fn serialize_len(mut len: u32) -> Result<Vec<u8>, TransactionError> {
 }
 
 fn deserialize_len(stream: &mut &[u8]) -> Result<u32, TransactionError> {
+    const VL_LEN_TWO_BYTE_BASE: u32 = 193;
+    const VL_LEN_THREE_BYTE_BASE: u32 = 12481;
+    const VL_LEN_MAX: u32 = 918744;
+
     let mut b = [0u8; 1];
-    let _ = stream.read(&mut b)?;
+    stream.read_exact(&mut b)?;
 
     match b[0] {
         (..=192) => Ok(b[0] as u32),
         (193..=240) => {
             let mut buf = [0u8; 1];
-            let _ = stream.read(&mut buf)?;
-            let mut len = [0u8; 4];
-            len[2] = b[0] - 193;
-            len[3] = buf[0];
-            Ok(u32::from_be_bytes(len))
+            stream.read_exact(&mut buf)?;
+            let len = VL_LEN_TWO_BYTE_BASE + (((b[0] - 193) as u32) << 8) + (buf[0] as u32);
+            Ok(len)
         }
-        (241..) => {
+        (241..=254) => {
             let mut buf = [0u8; 2];
-            let _ = stream.read(&mut buf)?;
-            let mut len = [0u8; 4];
-            len[1] = b[0] - 241;
-            len[2] = buf[0];
-            len[3] = buf[1];
-            Ok(u32::from_be_bytes(len))
+            stream.read_exact(&mut buf)?;
+            let len = VL_LEN_THREE_BYTE_BASE
+                + (((b[0] - 241) as u32) << 16)
+                + ((buf[0] as u32) << 8)
+                + (buf[1] as u32);
+            if len > VL_LEN_MAX {
+                return Err(TransactionError::Message(
+                    "Maximum length exceeded".to_string(),
+                ));
+            }
+            Ok(len)
         }
+        255 => Err(TransactionError::Message(
+            "Invalid VL length prefix 255".to_string(),
+        )),
     }
 }
 
@@ -1498,25 +1529,25 @@ fn serialize_type(typ: SerializedTypeID, val: u32) -> Result<Vec<u8>, Transactio
 
 fn deserialize_type(stream: &mut &[u8]) -> Result<(u8, u8), TransactionError> {
     let mut b = [0u8; 1];
-    let _ = stream.read(&mut b)?;
+    stream.read_exact(&mut b)?;
 
     match (b[0] & 0xf0 == 0, b[0] & 0x0f == 0) {
         // both higher and lower 4 bits are zero
         (true, true) => {
             let mut buf = [0u8; 2];
-            let _ = stream.read(&mut buf)?;
+            stream.read_exact(&mut buf)?;
             Ok((buf[0], buf[1]))
         }
         // only higher 4 bits are zero
         (true, false) => {
             let mut buf = [0u8; 1];
-            let _ = stream.read(&mut buf)?;
+            stream.read_exact(&mut buf)?;
             Ok((buf[0], b[0]))
         }
         // only lower 4 bits are zero
         (false, true) => {
             let mut buf = [0u8; 1];
-            let _ = stream.read(&mut buf)?;
+            stream.read_exact(&mut buf)?;
             Ok((b[0] >> 4, buf[0]))
         }
         // neither higher 4 bits nor lower 4 bits are zero
@@ -1615,7 +1646,7 @@ impl SerializedType {
 
                 // Then we extract the account id
                 let mut account_id = [0u8; 20];
-                let _ = stream.read(&mut account_id)?;
+                stream.read_exact(&mut account_id)?;
 
                 // Return the ST
                 Ok(SerializedType::Account {
@@ -1625,7 +1656,7 @@ impl SerializedType {
             }
             SerializedTypeID::Amount => {
                 let mut first_eight = [0u8; 8];
-                let _ = stream.read(&mut first_eight)?;
+                stream.read_exact(&mut first_eight)?;
 
                 // Bit 63 (first_eight[0] & 0x80) indicates whether this is an Issued Currency (1) or native XRP (0).
                 let value = if first_eight[0] & 0x80 == 0 {
@@ -1633,7 +1664,7 @@ impl SerializedType {
                 } else {
                     let mut raw_iou = [0u8; 48];
                     raw_iou[0..8].copy_from_slice(&first_eight);
-                    let _ = stream.read(&mut raw_iou[8..48])?;
+                    stream.read_exact(&mut raw_iou[8..48])?;
                     AmountValue::Issued(IssuedAmount::from_bytes(&raw_iou)?)
                 };
 
@@ -1642,7 +1673,7 @@ impl SerializedType {
             }
             SerializedTypeID::Uint16 => {
                 let mut value = [0u8; 2];
-                let _ = stream.read(&mut value)?;
+                stream.read_exact(&mut value)?;
                 let value = u16::from_be_bytes(value);
 
                 // Return the ST
@@ -1650,7 +1681,7 @@ impl SerializedType {
             }
             SerializedTypeID::Uint32 => {
                 let mut value = [0u8; 4];
-                let _ = stream.read(&mut value)?;
+                stream.read_exact(&mut value)?;
                 let value = u32::from_be_bytes(value);
 
                 // Return the ST
@@ -1662,7 +1693,7 @@ impl SerializedType {
 
                 // Then we extract the blob according to its length
                 let mut buffer = vec![0u8; len as usize];
-                let _ = stream.read(&mut buffer)?;
+                stream.read_exact(&mut buffer)?;
 
                 // Return the ST
                 Ok(SerializedType::Blob {
@@ -1749,7 +1780,10 @@ mod tests {
         RLUSD_TESTNET_ISSUER,
     };
 
-    use super::{AmountValue, RippleTransaction, RippleTransactionParameters, SerializedType};
+    use super::{
+        deserialize_len, serialize_len, AmountValue, RippleTransaction,
+        RippleTransactionParameters, SerializedType,
+    };
     use anychain_core::{
         crypto::{hash160, sha512},
         hex, PublicKey, Transaction, TransactionError,
@@ -3527,5 +3561,184 @@ mod tests {
                 used_ticket
             );
         }
+    }
+
+    #[test]
+    fn test_p0_1_deserialize_len_vl_offsets() {
+        for len in [0u32, 1, 192, 193, 194, 200, 12480, 12481, 13000, 918744] {
+            let encoded = serialize_len(len).unwrap();
+            let mut slice = encoded.as_slice();
+
+            let decoded = deserialize_len(&mut slice)
+                .unwrap_or_else(|err| panic!("failed to deserialize VL length {}: {:?}", len, err));
+
+            assert_eq!(
+                decoded, len,
+                "VL length roundtrip failed for {} (encoded as {:02x?})",
+                len, encoded
+            );
+            assert!(
+                slice.is_empty(),
+                "deserialize_len left {} trailing bytes for length {}",
+                slice.len(),
+                len
+            );
+        }
+    }
+
+    #[test]
+    fn test_p0_1_deserialize_len_rejects_invalid() {
+        // 255 is not a valid VL length prefix.
+        let mut slice = &[255u8, 0, 0][..];
+        assert!(
+            deserialize_len(&mut slice).is_err(),
+            "VL length prefix 255 must be rejected"
+        );
+
+        // Three-byte encoded length above 918744 must be rejected.
+        let mut slice = &[254u8, 255, 255][..];
+        assert!(
+            deserialize_len(&mut slice).is_err(),
+            "VL length above 918744 must be rejected"
+        );
+
+        // Truncated variable-length encodings must be rejected.
+        let mut slice = &[193u8][..];
+        assert!(
+            deserialize_len(&mut slice).is_err(),
+            "truncated two-byte VL length must be rejected"
+        );
+
+        let mut slice = &[241u8, 0][..];
+        assert!(
+            deserialize_len(&mut slice).is_err(),
+            "truncated three-byte VL length must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_p0_5_fee_overflow_rejected() {
+        let (_sk_from, pk_from, _from_account, to_account) = test_keys();
+
+        let params = RippleTransactionParameters::new_xrp_payment(
+            to_account,
+            12,
+            248,
+            0,
+            1_000_000,
+            vec![],
+            pk_from,
+        );
+        let mut bytes = RippleTransaction::new(&params).unwrap().to_bytes().unwrap();
+
+        // Replace Fee = 12 drops (`68 400000000000000c`) with
+        // Fee = 2^32 + 1 drops (`68 4000000100000001`).
+        let original_fee = [0x68u8, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c];
+        let high_fee = [0x68u8, 0x40, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01];
+
+        let fee_pos = bytes
+            .windows(original_fee.len())
+            .position(|window| window == original_fee)
+            .expect("Fee field not found in serialized transaction");
+        bytes[fee_pos..fee_pos + high_fee.len()].copy_from_slice(&high_fee);
+
+        let result = RippleTransaction::from_bytes(&bytes);
+        assert!(
+            result.is_err(),
+            "Fee above u32::MAX must be rejected instead of truncated"
+        );
+    }
+
+    #[test]
+    fn test_p0_5_fee_u32_max_roundtrip() {
+        let (_sk_from, pk_from, _from_account, to_account) = test_keys();
+
+        let params = RippleTransactionParameters::new_xrp_payment(
+            to_account,
+            u32::MAX,
+            248,
+            0,
+            1_000_000,
+            vec![],
+            pk_from,
+        );
+        let tx = RippleTransaction::new(&params).unwrap();
+        let bytes = tx.to_bytes().unwrap();
+        let decoded = RippleTransaction::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.params.fee, u32::MAX);
+    }
+
+    #[test]
+    fn test_from_bytes_rejects_trailing_bytes() {
+        let (_sk_from, pk_from, _from_account, to_account) = test_keys();
+
+        let params = RippleTransactionParameters::new_xrp_payment(
+            to_account,
+            12,
+            248,
+            0,
+            1_000_000,
+            vec![],
+            pk_from,
+        );
+        let mut bytes = RippleTransaction::new(&params).unwrap().to_bytes().unwrap();
+
+        // Terminate the root object, then append an extra byte that must not be ignored.
+        bytes.push(0xE1);
+        bytes.push(0x00);
+
+        let result = RippleTransaction::from_bytes(&bytes);
+        assert!(
+            result.is_err(),
+            "trailing bytes after root object must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_from_st_rejects_duplicate_top_level_field() {
+        let (_sk_from, pk_from, _from_account, to_account) = test_keys();
+
+        let params = RippleTransactionParameters::new_xrp_payment(
+            to_account,
+            12,
+            248,
+            0,
+            1_000_000,
+            vec![],
+            pk_from,
+        );
+        let mut bytes = RippleTransaction::new(&params).unwrap().to_bytes().unwrap();
+
+        // Append a duplicate Fee field (field id 0x68, value 12 drops).
+        bytes.extend_from_slice(&[0x68, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c]);
+
+        let result = RippleTransaction::from_bytes(&bytes);
+        assert!(
+            result.is_err(),
+            "duplicate top-level transaction fields must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_from_bytes_rejects_truncated_field() {
+        let (_sk_from, pk_from, _from_account, to_account) = test_keys();
+
+        let params = RippleTransactionParameters::new_xrp_payment(
+            to_account,
+            12,
+            248,
+            0,
+            1_000_000,
+            vec![],
+            pk_from,
+        );
+        let mut bytes = RippleTransaction::new(&params).unwrap().to_bytes().unwrap();
+        bytes.pop();
+
+        let result = RippleTransaction::from_bytes(&bytes);
+        assert!(
+            result.is_err(),
+            "truncated transaction fields must be rejected"
+        );
     }
 }
