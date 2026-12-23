@@ -343,9 +343,7 @@ mod tests {
     use anychain_core::Address;
     use data_encoding::BASE32_NOPAD;
     use ed25519_dalek::{Signer, SigningKey};
-    use hiero_sdk::{AccountCreateTransaction, Client, PrivateKey};
-    use std::collections::HashMap;
-    use std::str::FromStr;
+    use hiero_sdk::{AccountCreateTransaction, PrivateKey};
 
     // const END_POINT: &str = "http://0.testnet.hedera.com:50211/proto.CryptoService/cryptoTransfer";
     const USDC: &str = "0.0.429274";
@@ -374,46 +372,8 @@ mod tests {
         TransactionBody::decode(&*signed.body_bytes).unwrap()
     }
 
-    #[ignore]
-    #[tokio::test]
-    async fn test_transfer_alice_to_bob() {
-        // 1. Setup client with ECDSA operator (Alice's funded account 0.0.8007608) to pay for the initial account creation
-        let mut custom_nodes = HashMap::new();
-        custom_nodes.insert(
-            "35.237.119.55:50211".to_string(),
-            AccountId::from_str("0.0.4").unwrap(),
-        );
-        let client = Client::for_network(custom_nodes).unwrap();
-        let id_alice = AccountId::from_str("0.0.8007608").unwrap();
-        let sk_alice = PrivateKey::from_str_ecdsa(PRIVATE_HEX_ALICE).unwrap();
-        client.set_operator(id_alice, sk_alice);
-        client.set_default_max_transaction_fee(hiero_sdk::Hbar::from_tinybars(1_000_000)); // Limit default max fee to 0.01 HBAR!
-
-        let id_bob = AccountId::from_str("0.0.9549757").unwrap();
-
-        let create_response = hiero_sdk::TransferTransaction::new()
-            .hbar_transfer(id_alice, hiero_sdk::Hbar::from_tinybars(-100_000_000)) // Fund Bob with 0.05 HBAR
-            .hbar_transfer(id_bob, hiero_sdk::Hbar::from_tinybars(100_000_000))
-            .max_transaction_fee(hiero_sdk::Hbar::from_tinybars(78_000_000)) // 0.78 HBAR maximum fee to exactly cover actual creation fees within Alice's 84M balance limit
-            .execute(&client)
-            .await
-            .unwrap();
-
-        let _create_receipt = create_response.get_receipt(&client).await.unwrap();
-        let info = hiero_sdk::AccountInfoQuery::new()
-            .account_id(id_bob)
-            .execute(&client)
-            .await
-            .unwrap();
-        let id_bob = info.account_id;
-        println!(
-            "Successfully transferred {} HBARs to account: {}",
-            1, id_bob
-        );
-    }
-
-    #[tokio::test]
-    async fn test_transfer_bob_to_alice() {
+    #[test]
+    fn test_transfer_bob_to_alice() {
         let id_bob = "0.0.9549757".to_string();
         let id_alice = "0.0.8007608".to_string();
 
@@ -446,8 +406,8 @@ mod tests {
         assert_eq!(decoded.params.node, "0.0.3");
     }
 
-    #[tokio::test]
-    async fn test_transfer_bob_to_caro_hip32_ed25519() {
+    #[test]
+    fn test_transfer_bob_to_caro_hip32_ed25519() {
         let id_bob = "0.0.9549757".to_string();
 
         let sk_bob = PrivateKey::from_str_ed25519(PRIVATE_HEX_BOB).unwrap();
@@ -513,8 +473,8 @@ mod tests {
         assert_eq!(decoded.params.node, "0.0.3");
     }
 
-    #[tokio::test]
-    async fn test_transfer_bob_to_ecdsa_hip32_alias() {
+    #[test]
+    fn test_transfer_bob_to_ecdsa_hip32_alias() {
         let id_bob = "0.0.9549757".to_string();
         let sk_bob = PrivateKey::from_str_ed25519(PRIVATE_HEX_BOB).unwrap();
         let pk_bob = sk_bob.public_key().to_bytes();
@@ -563,8 +523,8 @@ mod tests {
         assert_eq!(decoded.params.amount, 50_000_000);
     }
 
-    #[tokio::test]
-    async fn test_transfer_bob_to_caro_usdc() {
+    #[test]
+    fn test_transfer_bob_to_caro_usdc() {
         let id_bob = "0.0.9549757".to_string();
         let id_caro = "0.0.10248559".to_string();
 
@@ -593,8 +553,8 @@ mod tests {
         assert_eq!(decoded.params.amount, 10_000_000);
     }
 
-    #[tokio::test]
-    async fn test_transfer_usdc_to_hip32_alias() {
+    #[test]
+    fn test_transfer_usdc_to_hip32_alias() {
         let id_bob = "0.0.9549757".to_string();
         let sk_bob = PrivateKey::from_str_ed25519(PRIVATE_HEX_BOB).unwrap();
         let pk_bob = sk_bob.public_key().to_bytes();

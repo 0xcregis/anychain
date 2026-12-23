@@ -320,15 +320,10 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "hiero-sdk",
- "http",
- "http-body-util",
- "pbkdf2 0.12.2",
  "prost 0.13.5",
  "serde",
- "sha2 0.10.9",
  "time",
  "tokio",
- "tonic",
 ]
 
 [[package]]
