@@ -16,7 +16,7 @@ jobs:
 
     strategy:
       matrix:
-        rust-version: [ 1.100.0 ]
+        rust-version: [ 1.101.0 ]
 
     steps:
       - name: Checkout code
