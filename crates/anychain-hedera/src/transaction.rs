@@ -5,8 +5,8 @@ use {
         },
         format::HederaFormat,
         protobuf::{
-            transaction_body::Data, SignedTransaction, Transaction as TransactionWrapper,
-            TransactionBody, TransactionList,
+            transaction_body::Data, AccountAmount, SignedTransaction,
+            Transaction as TransactionWrapper, TransactionBody, TransactionList,
         },
         public_key::HederaPublicKey,
     },
@@ -56,6 +56,23 @@ fn parse_token_id(s: &str) -> Result<TokenId, TransactionError> {
     }
 }
 
+fn reject_recipient_first_ordering(
+    account_amounts: &[AccountAmount],
+    context: &str,
+) -> Result<(), TransactionError> {
+    if account_amounts
+        .first()
+        .map(|entry| entry.amount > 0)
+        .unwrap_or(false)
+    {
+        return Err(TransactionError::Message(format!(
+            "Unsupported recipient-first {} transfer list ordering",
+            context
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct HederaTransactionParameters {
     pub token: Option<String>,
@@ -71,6 +88,11 @@ pub struct HederaTransactionParameters {
 
 impl HederaTransactionParameters {
     fn to_anytx(&self) -> Result<AnyTransaction, TransactionError> {
+        if self.amount <= 0 {
+            return Err(TransactionError::Message(
+                "Transfer amount must be positive".to_string(),
+            ));
+        }
         let from = parse_numeric_account_id(&self.from)?;
         let to = parse_recipient_account_id(&self.to)?;
         let neg_amount = self
@@ -269,7 +291,11 @@ impl Transaction for HederaTransaction {
                 (None, to, amount)
             }
             Data::CryptoTransfer(body) => {
-                if let Some(transfers) = body.transfers {
+                if let Some(transfers) = body
+                    .transfers
+                    .filter(|transfers| !transfers.account_amounts.is_empty())
+                {
+                    reject_recipient_first_ordering(&transfers.account_amounts, "HBAR")?;
                     let transfer = transfers.account_amounts.get(1).ok_or_else(|| {
                         TransactionError::Message("missing transfer recipient".to_string())
                     })?;
@@ -286,6 +312,7 @@ impl Transaction for HederaTransaction {
                     let list = body.token_transfers.first().ok_or_else(|| {
                         TransactionError::Message("empty token transfers".to_string())
                     })?;
+                    reject_recipient_first_ordering(&list.transfers, "token")?;
                     let token = list
                         .token
                         .as_ref()
@@ -343,9 +370,7 @@ mod tests {
     use anychain_core::Address;
     use data_encoding::BASE32_NOPAD;
     use ed25519_dalek::{Signer, SigningKey};
-    use hiero_sdk::{AccountCreateTransaction, Client, PrivateKey};
-    use std::collections::HashMap;
-    use std::str::FromStr;
+    use hiero_sdk::{AccountCreateTransaction, PrivateKey};
 
     // const END_POINT: &str = "http://0.testnet.hedera.com:50211/proto.CryptoService/cryptoTransfer";
     const USDC: &str = "0.0.429274";
@@ -374,46 +399,8 @@ mod tests {
         TransactionBody::decode(&*signed.body_bytes).unwrap()
     }
 
-    #[ignore]
-    #[tokio::test]
-    async fn test_transfer_alice_to_bob() {
-        // 1. Setup client with ECDSA operator (Alice's funded account 0.0.8007608) to pay for the initial account creation
-        let mut custom_nodes = HashMap::new();
-        custom_nodes.insert(
-            "35.237.119.55:50211".to_string(),
-            AccountId::from_str("0.0.4").unwrap(),
-        );
-        let client = Client::for_network(custom_nodes).unwrap();
-        let id_alice = AccountId::from_str("0.0.8007608").unwrap();
-        let sk_alice = PrivateKey::from_str_ecdsa(PRIVATE_HEX_ALICE).unwrap();
-        client.set_operator(id_alice, sk_alice);
-        client.set_default_max_transaction_fee(hiero_sdk::Hbar::from_tinybars(1_000_000)); // Limit default max fee to 0.01 HBAR!
-
-        let id_bob = AccountId::from_str("0.0.9549757").unwrap();
-
-        let create_response = hiero_sdk::TransferTransaction::new()
-            .hbar_transfer(id_alice, hiero_sdk::Hbar::from_tinybars(-100_000_000)) // Fund Bob with 0.05 HBAR
-            .hbar_transfer(id_bob, hiero_sdk::Hbar::from_tinybars(100_000_000))
-            .max_transaction_fee(hiero_sdk::Hbar::from_tinybars(78_000_000)) // 0.78 HBAR maximum fee to exactly cover actual creation fees within Alice's 84M balance limit
-            .execute(&client)
-            .await
-            .unwrap();
-
-        let _create_receipt = create_response.get_receipt(&client).await.unwrap();
-        let info = hiero_sdk::AccountInfoQuery::new()
-            .account_id(id_bob)
-            .execute(&client)
-            .await
-            .unwrap();
-        let id_bob = info.account_id;
-        println!(
-            "Successfully transferred {} HBARs to account: {}",
-            1, id_bob
-        );
-    }
-
-    #[tokio::test]
-    async fn test_transfer_bob_to_alice() {
+    #[test]
+    fn test_transfer_bob_to_alice() {
         let id_bob = "0.0.9549757".to_string();
         let id_alice = "0.0.8007608".to_string();
 
@@ -446,8 +433,8 @@ mod tests {
         assert_eq!(decoded.params.node, "0.0.3");
     }
 
-    #[tokio::test]
-    async fn test_transfer_bob_to_caro_hip32_ed25519() {
+    #[test]
+    fn test_transfer_bob_to_caro_hip32_ed25519() {
         let id_bob = "0.0.9549757".to_string();
 
         let sk_bob = PrivateKey::from_str_ed25519(PRIVATE_HEX_BOB).unwrap();
@@ -513,8 +500,8 @@ mod tests {
         assert_eq!(decoded.params.node, "0.0.3");
     }
 
-    #[tokio::test]
-    async fn test_transfer_bob_to_ecdsa_hip32_alias() {
+    #[test]
+    fn test_transfer_bob_to_ecdsa_hip32_alias() {
         let id_bob = "0.0.9549757".to_string();
         let sk_bob = PrivateKey::from_str_ed25519(PRIVATE_HEX_BOB).unwrap();
         let pk_bob = sk_bob.public_key().to_bytes();
@@ -563,8 +550,8 @@ mod tests {
         assert_eq!(decoded.params.amount, 50_000_000);
     }
 
-    #[tokio::test]
-    async fn test_transfer_bob_to_caro_usdc() {
+    #[test]
+    fn test_transfer_bob_to_caro_usdc() {
         let id_bob = "0.0.9549757".to_string();
         let id_caro = "0.0.10248559".to_string();
 
@@ -593,8 +580,8 @@ mod tests {
         assert_eq!(decoded.params.amount, 10_000_000);
     }
 
-    #[tokio::test]
-    async fn test_transfer_usdc_to_hip32_alias() {
+    #[test]
+    fn test_transfer_usdc_to_hip32_alias() {
         let id_bob = "0.0.9549757".to_string();
         let sk_bob = PrivateKey::from_str_ed25519(PRIVATE_HEX_BOB).unwrap();
         let pk_bob = sk_bob.public_key().to_bytes();
@@ -736,5 +723,181 @@ mod tests {
         assert_eq!(decoded.params.to, expected_hip32);
         assert_eq!(decoded.params.from, "0.0.9549757");
         assert_eq!(decoded.params.amount, 100_000_000);
+    }
+
+    fn proto_account_id(num: i64) -> protobuf::AccountId {
+        protobuf::AccountId {
+            shard_num: 0,
+            realm_num: 0,
+            account: Some(Account::AccountNum(num)),
+        }
+    }
+
+    fn encode_wrapped_body(body: protobuf::TransactionBody) -> Vec<u8> {
+        let body_bytes = body.encode_to_vec();
+        let signed = protobuf::SignedTransaction {
+            body_bytes,
+            sig_map: None,
+        };
+        let signed_bytes = signed.encode_to_vec();
+        let wrapper = protobuf::Transaction {
+            signed_transaction_bytes: signed_bytes,
+        };
+        let payload = wrapper.encode_to_vec();
+        let mut grpc_bytes = Vec::with_capacity(5 + payload.len());
+        grpc_bytes.push(0u8);
+        grpc_bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        grpc_bytes.extend_from_slice(&payload);
+        grpc_bytes
+    }
+
+    #[test]
+    fn test_hedera_recipient_first_list_empty_transfer_list_and_non_positive_amount() {
+        for amount in [0i64, -1, i64::MIN] {
+            let params = HederaTransactionParameters {
+                token: None,
+                from: "0.0.8007608".to_string(),
+                to: "0.0.9549757".to_string(),
+                amount,
+                fee: 100_000,
+                now: 1770364044,
+                memo: String::new(),
+                public_key: vec![],
+                node: "0.0.3".to_string(),
+            };
+            let err = HederaTransaction::new(&params)
+                .unwrap()
+                .to_bytes()
+                .unwrap_err();
+            assert!(
+                matches!(err, TransactionError::Message(ref msg) if msg.contains("Transfer amount must be positive")),
+                "expected non-positive amount {amount} to be rejected, got: {err:?}"
+            );
+        }
+
+        // An empty HBAR TransferList placeholder must not shadow HTS token transfers.
+        let body = protobuf::TransactionBody {
+            transaction_id: Some(protobuf::TransactionId {
+                transaction_valid_start: Some(protobuf::Timestamp {
+                    seconds: 1770364044,
+                    nanos: 0,
+                }),
+                account_id: Some(proto_account_id(8007608)),
+                scheduled: false,
+                nonce: 0,
+            }),
+            node_account_id: Some(proto_account_id(3)),
+            transaction_fee: 200_000_000,
+            transaction_valid_duration: None,
+            generate_record: false,
+            memo: "token with empty hbar list".to_string(),
+            data: Some(Data::CryptoTransfer(
+                protobuf::CryptoTransferTransactionBody {
+                    transfers: Some(protobuf::TransferList {
+                        account_amounts: vec![],
+                    }),
+                    token_transfers: vec![protobuf::TokenTransferList {
+                        token: Some(protobuf::TokenId {
+                            shard_num: 0,
+                            realm_num: 0,
+                            token_num: 429274,
+                        }),
+                        transfers: vec![
+                            protobuf::AccountAmount {
+                                account_id: Some(proto_account_id(8007608)),
+                                amount: -10_000_000,
+                                is_approval: false,
+                            },
+                            protobuf::AccountAmount {
+                                account_id: Some(proto_account_id(9549757)),
+                                amount: 10_000_000,
+                                is_approval: false,
+                            },
+                        ],
+                    }],
+                },
+            )),
+        };
+
+        let bytes = encode_wrapped_body(body);
+        let decoded = HederaTransaction::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.params.token, Some("0.0.429274".to_string()));
+        assert_eq!(decoded.params.from, "0.0.8007608");
+        assert_eq!(decoded.params.to, "0.0.9549757");
+        assert_eq!(decoded.params.amount, 10_000_000);
+
+        let make_body =
+            |crypto: protobuf::CryptoTransferTransactionBody| protobuf::TransactionBody {
+                transaction_id: Some(protobuf::TransactionId {
+                    transaction_valid_start: Some(protobuf::Timestamp {
+                        seconds: 1770364044,
+                        nanos: 0,
+                    }),
+                    account_id: Some(proto_account_id(8007608)),
+                    scheduled: false,
+                    nonce: 0,
+                }),
+                node_account_id: Some(proto_account_id(3)),
+                transaction_fee: 200_000_000,
+                transaction_valid_duration: None,
+                generate_record: false,
+                memo: "recipient-first".to_string(),
+                data: Some(Data::CryptoTransfer(crypto)),
+            };
+
+        // Recipient-first HBAR transfer lists must be intercepted before get(1).
+        let recipient_first_hbar = make_body(protobuf::CryptoTransferTransactionBody {
+            transfers: Some(protobuf::TransferList {
+                account_amounts: vec![
+                    protobuf::AccountAmount {
+                        account_id: Some(proto_account_id(9549757)),
+                        amount: 10_000_000,
+                        is_approval: false,
+                    },
+                    protobuf::AccountAmount {
+                        account_id: Some(proto_account_id(8007608)),
+                        amount: -10_000_000,
+                        is_approval: false,
+                    },
+                ],
+            }),
+            token_transfers: vec![],
+        });
+        let err =
+            HederaTransaction::from_bytes(&encode_wrapped_body(recipient_first_hbar)).unwrap_err();
+        assert!(
+            matches!(err, TransactionError::Message(ref msg) if msg.contains("recipient-first")),
+            "expected recipient-first HBAR list to be rejected, got: {err:?}"
+        );
+
+        // Recipient-first token transfer lists must be intercepted before get(1).
+        let recipient_first_token = make_body(protobuf::CryptoTransferTransactionBody {
+            transfers: None,
+            token_transfers: vec![protobuf::TokenTransferList {
+                token: Some(protobuf::TokenId {
+                    shard_num: 0,
+                    realm_num: 0,
+                    token_num: 429274,
+                }),
+                transfers: vec![
+                    protobuf::AccountAmount {
+                        account_id: Some(proto_account_id(9549757)),
+                        amount: 10_000_000,
+                        is_approval: false,
+                    },
+                    protobuf::AccountAmount {
+                        account_id: Some(proto_account_id(8007608)),
+                        amount: -10_000_000,
+                        is_approval: false,
+                    },
+                ],
+            }],
+        });
+        let err =
+            HederaTransaction::from_bytes(&encode_wrapped_body(recipient_first_token)).unwrap_err();
+        assert!(
+            matches!(err, TransactionError::Message(ref msg) if msg.contains("recipient-first")),
+            "expected recipient-first token list to be rejected, got: {err:?}"
+        );
     }
 }
