@@ -487,6 +487,18 @@ impl StellarOperation {
             }
             OperationBody::InvokeHostFunction(op) => {
                 if let HostFunction::InvokeContract(args) = &op.host_function {
+                    if args.function_name.0.as_slice() != b"transfer".as_slice() {
+                        return Err(TransactionError::Message(format!(
+                            "Unsupported contract call function '{}': only 'transfer' is supported",
+                            args.function_name.0
+                        )));
+                    }
+                    if args.args.len() != 3 {
+                        return Err(TransactionError::Message(format!(
+                            "Invalid transfer call: expected 3 arguments, got {}",
+                            args.args.len()
+                        )));
+                    }
                     let contract = scaddress_to_contract(&args.contract_address)?;
                     match (args.args.get(1), args.args.get(2)) {
                         (Some(to), Some(amount)) => {
@@ -770,6 +782,18 @@ impl StellarTransactionParameters {
     }
 
     fn from_xdr_tx(tx: &Tx, network_id: u8) -> Result<Self, TransactionError> {
+        if tx.cond != Preconditions::None {
+            return Err(TransactionError::Message(
+                "Unsupported transaction preconditions: only Preconditions::None is supported"
+                    .to_string(),
+            ));
+        }
+        if tx.ext != TransactionExt::V0 {
+            return Err(TransactionError::Message(
+                "Unsupported transaction extension: only TransactionExt::V0 is supported"
+                    .to_string(),
+            ));
+        }
         if tx.fee == 0 {
             return Err(TransactionError::Message(
                 "Transaction fee must be greater than 0".to_string(),
@@ -2861,6 +2885,157 @@ mod tests {
         println!(
             "Verified new_recipient final state: sequence={}, XLM balance={:?}",
             recipient_final_seq, recipient_native_balance
+        );
+    }
+
+    #[test]
+    fn test_from_xdr_rejects_mangled_preconditions_muxed_and_non_transfer_invoke() {
+        use stellar_xdr::{
+            MuxedAccount, MuxedAccountMed25519, SorobanTransactionData, TimeBounds, TimePoint,
+        };
+
+        let from = StellarAddress(ADDR_ALICE.to_string());
+        let to = StellarAddress(ADDR_BOB.to_string());
+        let pay_body = StellarOperation::payment(to.clone(), 1_000)
+            .to_operation_body(&from)
+            .unwrap();
+
+        let wrap_v1 = |tx: Tx| -> Vec<u8> {
+            TransactionEnvelope::Tx(TransactionV1Envelope {
+                tx,
+                signatures: VecM::default(),
+            })
+            .to_xdr(Limits::none())
+            .unwrap()
+        };
+
+        let make_tx =
+            |source_account: MuxedAccount, cond: Preconditions, ext: TransactionExt| -> Tx {
+                Tx {
+                    source_account,
+                    fee: 100,
+                    seq_num: SequenceNumber(2),
+                    cond,
+                    memo: Memo::None,
+                    operations: vec![Operation {
+                        source_account: None,
+                        body: pay_body.clone(),
+                    }]
+                    .try_into()
+                    .unwrap(),
+                    ext,
+                }
+            };
+
+        let base_source = from.to_muxed_account().unwrap();
+        let base_tx = make_tx(base_source.clone(), Preconditions::None, TransactionExt::V0);
+        assert!(StellarTransaction::from_bytes(&wrap_v1(base_tx)).is_ok());
+
+        // Non-None preconditions are rejected instead of being silently stripped.
+        let cond_tx = make_tx(
+            base_source.clone(),
+            Preconditions::Time(TimeBounds {
+                min_time: TimePoint(0),
+                max_time: TimePoint(0),
+            }),
+            TransactionExt::V0,
+        );
+        let err = StellarTransaction::from_bytes(&wrap_v1(cond_tx)).unwrap_err();
+        assert!(err.to_string().contains("preconditions"));
+
+        // Non-V0 transaction extensions are rejected instead of being silently stripped.
+        let ext_tx = make_tx(
+            base_source.clone(),
+            Preconditions::None,
+            TransactionExt::V1(SorobanTransactionData::default()),
+        );
+        let err = StellarTransaction::from_bytes(&wrap_v1(ext_tx)).unwrap_err();
+        assert!(err.to_string().contains("extension"));
+
+        // Muxed source accounts are rejected instead of dropping the muxed ID.
+        let muxed_tx = make_tx(
+            MuxedAccount::MuxedEd25519(MuxedAccountMed25519 {
+                id: 42,
+                ed25519: stellar_xdr::Uint256(from.to_array().unwrap()),
+            }),
+            Preconditions::None,
+            TransactionExt::V0,
+        );
+        let err = StellarTransaction::from_bytes(&wrap_v1(muxed_tx)).unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("muxed"));
+
+        // Muxed payment destinations are rejected instead of dropping the muxed ID.
+        let muxed_dest_body = OperationBody::Payment(PaymentOp {
+            destination: MuxedAccount::MuxedEd25519(MuxedAccountMed25519 {
+                id: 99,
+                ed25519: stellar_xdr::Uint256(to.to_array().unwrap()),
+            }),
+            asset: Asset::Native,
+            amount: 1_000,
+        });
+        let wrap_body = |body: OperationBody| -> Vec<u8> {
+            TransactionEnvelope::Tx(TransactionV1Envelope {
+                tx: Tx {
+                    source_account: base_source.clone(),
+                    fee: 100,
+                    seq_num: SequenceNumber(2),
+                    cond: Preconditions::None,
+                    memo: Memo::None,
+                    operations: vec![Operation {
+                        source_account: None,
+                        body,
+                    }]
+                    .try_into()
+                    .unwrap(),
+                    ext: TransactionExt::V0,
+                },
+                signatures: VecM::default(),
+            })
+            .to_xdr(Limits::none())
+            .unwrap()
+        };
+        let err = StellarTransaction::from_bytes(&wrap_body(muxed_dest_body)).unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("muxed"));
+
+        // Non-transfer contract calls (e.g. approve) are rejected, not decoded as transfer.
+        let contract = ScAddress::Contract(ContractId(Hash([0x33; 32])));
+        let make_invoke = |function_name: &str, args: Vec<ScVal>| -> OperationBody {
+            OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
+                host_function: HostFunction::InvokeContract(InvokeContractArgs {
+                    contract_address: contract.clone(),
+                    function_name: ScSymbol(StringM::try_from(function_name).unwrap()),
+                    args: args.try_into().unwrap(),
+                }),
+                auth: VecM::default(),
+            })
+        };
+        let from_sc = ScVal::Address(ScAddress::Account(from.to_account_id().unwrap()));
+        let to_sc = ScVal::Address(ScAddress::Account(to.to_account_id().unwrap()));
+
+        let approve_body = make_invoke(
+            "approve",
+            vec![from_sc.clone(), to_sc.clone(), ScVal::I64(100)],
+        );
+        let err = StellarOperation::from_operation_body(&approve_body).unwrap_err();
+        assert!(err.to_string().contains("transfer"));
+
+        // `transfer` with an unexpected argument count is rejected.
+        let wrong_arity_body = make_invoke("transfer", vec![from_sc.clone(), to_sc.clone()]);
+        let err = StellarOperation::from_operation_body(&wrong_arity_body).unwrap_err();
+        assert!(err.to_string().contains("3 arguments"));
+
+        // Valid Soroban transfer still decodes correctly.
+        let transfer_body = make_invoke("transfer", vec![from_sc, to_sc, ScVal::I64(100)]);
+        let op = StellarOperation::from_operation_body(&transfer_body).unwrap();
+        assert_eq!(
+            op,
+            StellarOperation::TokenTransfer {
+                token: StellarToken::Soroban {
+                    contract: ContractId(Hash([0x33; 32])).to_string(),
+                },
+                to: to.clone(),
+                amount: 100,
+            }
         );
     }
 }

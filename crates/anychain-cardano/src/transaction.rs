@@ -10,7 +10,7 @@ use cml_chain::{
     },
     crypto::{Vkey, Vkeywitness},
     transaction::{
-        Transaction as SignedTransaction, TransactionInput, TransactionOutput,
+        Transaction as SignedTransaction, TransactionBody, TransactionInput, TransactionOutput,
         TransactionWitnessSet,
     },
     utils::NetworkId,
@@ -76,36 +76,35 @@ impl CardanoTransaction {
         self.signatures = Some(sigs);
         self.to_bytes()
     }
-}
 
-impl Transaction for CardanoTransaction {
-    type Address = CardanoAddress;
-    type Format = CardanoFormat;
-    type PublicKey = CardanoPublicKey;
-    type TransactionId = CardanoTransactionId;
-    type TransactionParameters = CardanoTransactionParameters;
+    fn build_tx_body(&self) -> Result<TransactionBody, TransactionError> {
+        let first_input = self
+            .params
+            .inputs
+            .first()
+            .ok_or_else(|| TransactionError::InvalidInputs("inputs".to_string()))?;
+        let change_address = first_input
+            .address
+            .as_ref()
+            .ok_or(TransactionError::MissingOutpointAddress)?
+            .0
+            .clone();
 
-    fn new(params: &Self::TransactionParameters) -> Result<Self, TransactionError> {
-        Ok(CardanoTransaction {
-            params: params.clone(),
-            signatures: None,
-        })
-    }
-
-    fn sign(&mut self, _: Vec<u8>, _: u8) -> Result<Vec<u8>, TransactionError> {
-        todo!()
-    }
-
-    fn to_bytes(&self) -> Result<Vec<u8>, TransactionError> {
         let mut builder = create_default_tx_builder();
-        let change_address = self.params.inputs[0].address.clone();
-        let change_address = &change_address.unwrap().0;
 
         for input in &self.params.inputs {
             let txid = TransactionHash::from_hex(&input.txid)
                 .map_err(|e| TransactionError::Message(e.to_string()))?;
-            let address = input.address.clone().unwrap().0.clone();
-            let amount = Value::from(input.amount.unwrap());
+            let address = input
+                .address
+                .as_ref()
+                .ok_or(TransactionError::MissingOutpointAddress)?
+                .0
+                .clone();
+            let amount = input
+                .amount
+                .ok_or(TransactionError::MissingOutpointAmount)?;
+            let amount = Value::from(amount);
 
             let input = TransactionInput::new(txid, input.index);
 
@@ -142,30 +141,58 @@ impl Transaction for CardanoTransaction {
             .get_explicit_output()
             .map_err(|e| TransactionError::Message(e.to_string()))?;
 
-        let fee = input_amount.coin - output_amount.coin;
+        let fee = input_amount
+            .checked_sub(&output_amount)
+            .map_err(|e| TransactionError::Message(e.to_string()))?
+            .coin;
         builder.set_fee(fee);
 
         let network = NetworkId::from(self.params.network as u64);
         builder.set_network_id(network);
 
-        builder.set_ttl(self.params.slot + 200);
+        let ttl = self
+            .params
+            .slot
+            .checked_add(200)
+            .ok_or_else(|| TransactionError::Message("cardano ttl overflow".to_string()))?;
+        builder.set_ttl(ttl);
 
-        let tx = builder
-            .build(ChangeSelectionAlgo::Default, change_address)
+        Ok(builder
+            .build(ChangeSelectionAlgo::Default, &change_address)
             .map_err(|e| TransactionError::Message(e.to_string()))?
-            .body();
+            .body())
+    }
+}
+
+impl Transaction for CardanoTransaction {
+    type Address = CardanoAddress;
+    type Format = CardanoFormat;
+    type PublicKey = CardanoPublicKey;
+    type TransactionId = CardanoTransactionId;
+    type TransactionParameters = CardanoTransactionParameters;
+
+    fn new(params: &Self::TransactionParameters) -> Result<Self, TransactionError> {
+        Ok(CardanoTransaction {
+            params: params.clone(),
+            signatures: None,
+        })
+    }
+
+    fn sign(&mut self, _: Vec<u8>, _: u8) -> Result<Vec<u8>, TransactionError> {
+        todo!()
+    }
+
+    fn to_bytes(&self) -> Result<Vec<u8>, TransactionError> {
+        let tx = self.build_tx_body()?;
 
         match &self.signatures {
             Some(sigs) => {
                 let mut witnesses = vec![];
 
                 for sig in sigs {
-                    let pk = sig.public_key.as_slice();
-                    let rs = sig.rs.as_slice();
-
-                    let pk = Vkey::from_raw_bytes(pk)
+                    let pk = Vkey::from_raw_bytes(&sig.public_key)
                         .map_err(|e| TransactionError::Message(e.to_string()))?;
-                    let rs = Ed25519Signature::from_raw_bytes(rs)
+                    let rs = Ed25519Signature::from_raw_bytes(&sig.rs)
                         .map_err(|e| TransactionError::Message(e.to_string()))?;
 
                     let witness = Vkeywitness::new(pk, rs);
@@ -211,7 +238,16 @@ impl Transaction for CardanoTransaction {
             outputs.push(Output { address, amount });
         }
 
-        let network_id = tx.network_id.unwrap().network as u8;
+        let network_id = match tx.network_id {
+            Some(n) => u8::try_from(n.network).map_err(|_| {
+                TransactionError::Message(format!("unsupported cardano network id {}", n.network))
+            })?,
+            None => {
+                return Err(TransactionError::Message(
+                    "missing network id in cardano transaction body".to_string(),
+                ))
+            }
+        };
 
         Self::new(&CardanoTransactionParameters {
             inputs,
@@ -380,3 +416,138 @@ impl Transaction for CardanoTransaction {
 //         // println!("res: {}", res);
 //     }
 // }
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use super::*;
+
+    const MAINNET_ADDR: &str = "addr1v9qtfl6yyc623k737ady0nejj54k77nht4g4q6nzjv2ug5s0myrtj";
+    const TXID_HEX: &str = "56091f6bbb619518dbb5789d1b20de1c96fe2ca9d931df57a1eab12a7ab61c36";
+
+    fn addr(bech32: &str) -> CardanoAddress {
+        CardanoAddress::from_str(bech32).unwrap()
+    }
+
+    fn default_params() -> CardanoTransactionParameters {
+        CardanoTransactionParameters {
+            inputs: vec![Input {
+                txid: TXID_HEX.to_string(),
+                index: 0,
+                address: Some(addr(MAINNET_ADDR)),
+                amount: Some(10_000_000),
+            }],
+            outputs: vec![Output {
+                address: addr(MAINNET_ADDR),
+                amount: 1_000_000,
+            }],
+            slot: 157_022_633,
+            network: 1,
+        }
+    }
+
+    fn tx_body_cbor(network_id: Option<NetworkId>) -> Vec<u8> {
+        let tx_hash = TransactionHash::from_hex(TXID_HEX).unwrap();
+        let input = TransactionInput::new(tx_hash, 0);
+        let output =
+            TransactionOutput::new(addr(MAINNET_ADDR).0, Value::from(1_000_000u64), None, None);
+
+        let mut body = TransactionBody::new(vec![input].into(), vec![output], 200_000);
+        body.network_id = network_id;
+
+        let signed = SignedTransaction::new(body, TransactionWitnessSet::new(), true, None);
+        signed.to_cbor_bytes()
+    }
+
+    #[test]
+    fn from_bytes_with_network_id_succeeds() {
+        let bytes = tx_body_cbor(Some(NetworkId::mainnet()));
+        let tx = CardanoTransaction::from_bytes(&bytes).unwrap();
+
+        assert_eq!(tx.params.network, 1);
+        assert_eq!(tx.params.inputs.len(), 1);
+        assert_eq!(tx.params.outputs.len(), 1);
+    }
+
+    #[test]
+    fn from_bytes_without_network_id_returns_error() {
+        let bytes = tx_body_cbor(None);
+        let res = CardanoTransaction::from_bytes(&bytes);
+
+        assert!(matches!(res, Err(TransactionError::Message(_))));
+    }
+
+    #[test]
+    fn from_bytes_rejects_out_of_range_network_id() {
+        let bytes = tx_body_cbor(Some(NetworkId::new(999)));
+        let res = CardanoTransaction::from_bytes(&bytes);
+
+        assert!(matches!(res, Err(TransactionError::Message(_))));
+    }
+
+    #[test]
+    fn to_bytes_rejects_empty_inputs() {
+        let mut params = default_params();
+        params.inputs.clear();
+        let tx = CardanoTransaction::new(&params).unwrap();
+
+        assert!(matches!(
+            tx.to_bytes(),
+            Err(TransactionError::InvalidInputs(_))
+        ));
+    }
+
+    #[test]
+    fn to_bytes_rejects_missing_input_address() {
+        let mut params = default_params();
+        params.inputs[0].address = None;
+        let tx = CardanoTransaction::new(&params).unwrap();
+
+        assert!(matches!(
+            tx.to_bytes(),
+            Err(TransactionError::MissingOutpointAddress)
+        ));
+    }
+
+    #[test]
+    fn to_bytes_rejects_missing_input_amount() {
+        let mut params = default_params();
+        params.inputs[0].amount = None;
+        let tx = CardanoTransaction::new(&params).unwrap();
+
+        assert!(matches!(
+            tx.to_bytes(),
+            Err(TransactionError::MissingOutpointAmount)
+        ));
+    }
+
+    #[test]
+    fn decoded_tx_cannot_be_reserialized() {
+        let bytes = tx_body_cbor(Some(NetworkId::mainnet()));
+        let tx = CardanoTransaction::from_bytes(&bytes).unwrap();
+
+        assert!(matches!(
+            tx.to_bytes(),
+            Err(TransactionError::MissingOutpointAddress)
+        ));
+    }
+
+    #[test]
+    fn to_bytes_rejects_outputs_exceeding_inputs() {
+        let mut params = default_params();
+        params.outputs[0].amount = 20_000_000;
+        let tx = CardanoTransaction::new(&params).unwrap();
+
+        assert!(matches!(tx.to_bytes(), Err(TransactionError::Message(_))));
+    }
+
+    #[test]
+    fn to_bytes_rejects_ttl_overflow() {
+        let mut params = default_params();
+        params.slot = u64::MAX;
+        let tx = CardanoTransaction::new(&params).unwrap();
+
+        assert!(matches!(tx.to_bytes(), Err(TransactionError::Message(_))));
+    }
+}

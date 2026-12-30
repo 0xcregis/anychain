@@ -95,7 +95,7 @@ impl FilecoinAmountConverter for FilecoinAmount {
     }
 
     fn from_micro_fil(micro_fil_value: &str) -> Self {
-        let atto_fil_value = to_atto_fil(micro_fil_value, Denomination::MilliFIL.precision());
+        let atto_fil_value = to_atto_fil(micro_fil_value, Denomination::MicroFIL.precision());
         FilecoinAmount::from_decimal_str(&atto_fil_value)
     }
 
@@ -114,7 +114,7 @@ impl FilecoinAmountConverter for FilecoinAmount {
     }
 
     fn sub(self, b: Self) -> Self {
-        &self + &b
+        &self - &b
     }
 }
 
@@ -122,8 +122,60 @@ impl FilecoinAmountConverter for FilecoinAmount {
 mod tests {
     use super::*;
     #[test]
-    fn f() {
+    fn test_from_fil() {
         let atto_fil = FilecoinAmount::from_fil("0.0001");
         assert_eq!("100000000000000", atto_fil.to_string());
+    }
+
+    #[test]
+    fn poc_from_micro_fil_precision() {
+        assert_eq!(
+            "1000000",
+            FilecoinAmount::from_micro_fil("0.000001").to_string()
+        );
+        assert_eq!(
+            "1000000000000",
+            FilecoinAmount::from_micro_fil("1").to_string(),
+            "1 microFIL must equal 10^12 attoFIL, not 10^15"
+        );
+    }
+
+    #[test]
+    fn test_denomination_conversions() {
+        assert_eq!("1000", FilecoinAmount::from_femto_fil("1").to_string());
+        assert_eq!("1000000", FilecoinAmount::from_pico_fil("1").to_string());
+        assert_eq!("1000000000", FilecoinAmount::from_nano_fil("1").to_string());
+        assert_eq!(
+            "1000000000000",
+            FilecoinAmount::from_micro_fil("1").to_string()
+        );
+        assert_eq!(
+            "1000000000000000",
+            FilecoinAmount::from_milli_fil("1").to_string()
+        );
+        assert_eq!(
+            "1000000000000000000",
+            FilecoinAmount::from_fil("1").to_string()
+        );
+    }
+
+    #[test]
+    fn poc_sub_performs_subtraction() {
+        let a = FilecoinAmount::from_nano_fil("10");
+        let b = FilecoinAmount::from_nano_fil("3");
+        assert_eq!(
+            FilecoinAmount::from_nano_fil("7").to_string(),
+            a.sub(b).to_string()
+        );
+    }
+
+    #[test]
+    fn test_add() {
+        let a = FilecoinAmount::from_nano_fil("10");
+        let b = FilecoinAmount::from_nano_fil("3");
+        assert_eq!(
+            FilecoinAmount::from_nano_fil("13").to_string(),
+            a.add(b).to_string()
+        );
     }
 }

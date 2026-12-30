@@ -14,14 +14,15 @@ repository = { workspace = true }
 
 [dependencies]
 anychain-core = { path = "../anychain-core", version = "0.1.8" }
-sp-core = "38.1.0"
 base58 = { workspace = true }
-parity-scale-codec = { version = "3.6.5" }
 ed25519-dalek = { workspace = true }
 serde_json = { workspace = true }
 libsecp256k1 = { workspace = true }
 blake2b_simd = { workspace = true }
 sha2 = {workspace = true}
+# Polkadot-specific dependencies
+sp-core = "38.1.0"
+parity-scale-codec = { version = "3.6.5" }
 
 [dev-dependencies]
 curve25519-dalek = {workspace = true}

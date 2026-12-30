@@ -21,7 +21,11 @@ impl StellarAddress {
     pub fn from_muxed_account(muxed_account: &MuxedAccount) -> Result<Self, AddressError> {
         match muxed_account {
             MuxedAccount::Ed25519(pk) => Self::from_array(pk.0),
-            MuxedAccount::MuxedEd25519(muxed) => Self::from_array(muxed.ed25519.0),
+            MuxedAccount::MuxedEd25519(_) => Err(AddressError::Crate(
+                "from_muxed_account",
+                "Unsupported muxed account (MuxedEd25519): muxed account ID cannot be represented"
+                    .to_string(),
+            )),
         }
     }
 
@@ -122,5 +126,16 @@ mod tests {
             "GAVMFTW4Y7EFICACWXKKDEIOKAD3YNXUPMZ77VLDRRZB25FJSHLU6WZR"
         ));
         assert!(!StellarAddress::is_valid("foo"))
+    }
+
+    #[test]
+    fn test_from_muxed_account_rejects_muxed() {
+        let addr = StellarAddress::from_str(ADDRESS_ALICE).unwrap();
+        let muxed = MuxedAccount::MuxedEd25519(stellar_xdr::MuxedAccountMed25519 {
+            id: 7,
+            ed25519: stellar_xdr::Uint256(addr.to_array().unwrap()),
+        });
+        assert!(StellarAddress::from_muxed_account(&muxed).is_err());
+        assert!(StellarAddress::from_muxed_account(&addr.to_muxed_account().unwrap()).is_ok());
     }
 }

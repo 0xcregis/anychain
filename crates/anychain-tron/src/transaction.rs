@@ -24,8 +24,20 @@ pub struct TronTransactionParameters {
 
 impl TronTransactionParameters {
     pub fn set_ref_block(&mut self, number: i64, hash: &str) {
+        let hash = hex::decode(hash);
+        assert!(
+            hash.is_ok(),
+            "invalid ref block hash: {}",
+            hash.err().map(|e| e.to_string()).unwrap_or_default()
+        );
+        let hash = hash.unwrap();
+        assert!(
+            hash.len() >= 16,
+            "invalid ref block hash length: expected at least 16 bytes, got {}",
+            hash.len()
+        );
         self.ref_block_bytes = vec![((number & 0xff00) >> 8) as u8, (number & 0xff) as u8];
-        hex::decode(hash).unwrap()[8..16].clone_into(&mut self.ref_block_hash)
+        self.ref_block_hash = hash[8..16].to_vec();
     }
 
     pub fn set_contract(&mut self, mut ct: Contract) {
@@ -68,7 +80,9 @@ impl TronTransactionParameters {
         }
 
         raw.timestamp = timestamp;
-        raw.expiration = timestamp + self.expiration;
+        raw.expiration = timestamp.checked_add(self.expiration).ok_or_else(|| {
+            TransactionError::Message("tron transaction expiration overflow".to_string())
+        })?;
         raw.ref_block_bytes.clone_from(&self.ref_block_bytes);
         raw.ref_block_hash.clone_from(&self.ref_block_hash);
 
@@ -142,8 +156,14 @@ impl Transaction for TronTransaction {
     type TransactionParameters = TronTransactionParameters;
 
     fn new(params: &Self::TransactionParameters) -> Result<Self, TransactionError> {
+        // Pin the timestamp once so that the txID computed for signing and the
+        // bytes produced later by `sign`/`to_bytes` stay consistent.
+        let mut data = params.clone();
+        if data.timestamp == 0 {
+            data.timestamp = trx::timestamp_millis();
+        }
         Ok(Self {
-            data: params.clone(),
+            data,
             signature: None,
         })
     }
@@ -154,38 +174,71 @@ impl Transaction for TronTransaction {
     }
 
     fn from_bytes(stream: &[u8]) -> Result<Self, TransactionError> {
-        let (raw, sig) = if let Ok(tx) = TransactionProto::parse_from_bytes(stream) {
-            if !tx.signature.is_empty() {
-                let raw = tx.raw_data.unwrap();
-                let sig = tx.signature[0].clone();
+        let illegal_stream =
+            || TransactionError::Message("illegal tron transaction stream".to_string());
+
+        let (raw, sig) = match TransactionProto::parse_from_bytes(stream) {
+            Ok(tx) if !tx.signature.is_empty() => {
+                let raw = tx.raw_data.into_option().ok_or_else(|| {
+                    TransactionError::Message(
+                        "illegal tron transaction: signed transaction has no raw_data".to_string(),
+                    )
+                })?;
+                let sig = tx.signature.into_iter().next().ok_or_else(illegal_stream)?;
                 match sig.len() == 65 {
                     true => (raw, Some(TronTransactionSignature(sig))),
                     false => (raw, None),
                 }
-            } else if let Ok(raw) = TransactionRaw::parse_from_bytes(stream) {
-                (raw, None)
-            } else {
-                return Err(TransactionError::Message(
-                    "illegal tron transaction stream".to_string(),
-                ));
             }
-        } else if let Ok(raw) = TransactionRaw::parse_from_bytes(stream) {
-            (raw, None)
-        } else {
-            return Err(TransactionError::Message(
-                "illegal tron transaction stream".to_string(),
-            ));
+            Ok(tx) => {
+                // An unsigned `Transaction` proto only has `raw_data`, which shares
+                // the field-1 wire tag with `Transaction.raw.ref_block_bytes`. Use
+                // the embedded raw when it looks like a real transaction, otherwise
+                // fall back to parsing the stream directly as a `TransactionRaw`.
+                let proto_raw = tx.raw_data.into_option();
+                match proto_raw {
+                    Some(raw) if raw.contract.len() == 1 => (raw, None),
+                    proto_raw => match TransactionRaw::parse_from_bytes(stream) {
+                        Ok(raw) => (raw, None),
+                        Err(_) => match proto_raw {
+                            Some(raw) => (raw, None),
+                            None => return Err(illegal_stream()),
+                        },
+                    },
+                }
+            }
+            Err(_) => match TransactionRaw::parse_from_bytes(stream) {
+                Ok(raw) => (raw, None),
+                Err(_) => return Err(illegal_stream()),
+            },
         };
+
+        if raw.contract.len() != 1 {
+            return Err(TransactionError::Message(format!(
+                "illegal tron transaction: expected exactly 1 contract, got {}",
+                raw.contract.len()
+            )));
+        }
+        if raw.expiration < raw.timestamp {
+            return Err(TransactionError::Message(
+                "illegal tron transaction: expiration precedes timestamp".to_string(),
+            ));
+        }
+        let expiration = raw.expiration.checked_sub(raw.timestamp).ok_or_else(|| {
+            TransactionError::Message(
+                "illegal tron transaction: expiration - timestamp overflow".to_string(),
+            )
+        })?;
 
         let param = TronTransactionParameters {
             timestamp: raw.timestamp,
-            expiration: raw.expiration - raw.timestamp,
+            expiration,
             ref_block_bytes: raw.ref_block_bytes.clone(),
             ref_block_hash: raw.ref_block_hash.clone(),
             memo: String::from_utf8(raw.data.clone())
                 .map_err(|e| TransactionError::Crate("protobuf", e.to_string()))?,
             fee_limit: raw.fee_limit,
-            contract: raw.contract[0].clone(),
+            contract: raw.contract.into_iter().next().ok_or_else(illegal_stream)?,
         };
 
         Ok(Self {
@@ -338,5 +391,145 @@ mod tests {
         param2.set_contract(ct2);
         let tx2 = TronTransaction::new(&param2).unwrap();
         assert_eq!(tx2.to_bytes().unwrap(), raw_bytes);
+    }
+
+    #[test]
+    fn test_set_ref_block_validation() {
+        let mut param = TronTransactionParameters::default();
+        param.set_ref_block(1, &"00".repeat(16));
+
+        let hash = "000000000196d21784deb05dee04c69ed112b8e078e74019f9a0b1df6adc414e";
+        param.set_ref_block(26661399, hash);
+        assert_eq!(
+            param.ref_block_hash,
+            hex::decode(hash).unwrap()[8..16].to_vec()
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid ref block hash")]
+    fn test_set_ref_block_invalid_hex_panics() {
+        TronTransactionParameters::default().set_ref_block(1, "zz");
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid ref block hash length")]
+    fn test_set_ref_block_short_hash_panics() {
+        TronTransactionParameters::default().set_ref_block(1, &"00".repeat(15));
+    }
+
+    #[test]
+    fn poc_default_timestamp_deterministic_txid_and_bytes() {
+        let ct = trx::build_transfer_contract(
+            "TG7jQ7eGsns6nmQNfcKNgZKyKBFkx7CvXr",
+            "TFk5LfscQv8hYM11mZYmi3ZcnRfFc4LLap",
+            "10000000",
+        )
+        .unwrap();
+        let mut param = TronTransactionParameters::default();
+        param.set_contract(ct);
+
+        let mut tx = TronTransaction::new(&param).unwrap();
+        assert_ne!(tx.data.timestamp, 0);
+
+        let raw1 = tx.data.to_transaction_raw().unwrap();
+        let id1 = tx.to_transaction_id().unwrap();
+        let bytes1 = tx.to_bytes().unwrap();
+
+        let raw2 = tx.data.to_transaction_raw().unwrap();
+        let id2 = tx.to_transaction_id().unwrap();
+        let bytes2 = tx.to_bytes().unwrap();
+
+        assert_eq!(raw1, raw2);
+        assert_eq!(id1, id2);
+        assert_eq!(bytes1, bytes2);
+        assert_eq!(id1.txid, crypto::sha256(&raw1.write_to_bytes().unwrap()));
+
+        let signed = tx.sign(vec![1u8; 64], 1).unwrap();
+        let signed_proto = TransactionProto::parse_from_bytes(&signed).unwrap();
+        let signed_raw = signed_proto.raw_data.into_option().unwrap();
+        assert_eq!(
+            signed_raw.write_to_bytes().unwrap(),
+            raw1.write_to_bytes().unwrap()
+        );
+        assert_eq!(
+            id1.txid,
+            crypto::sha256(&signed_raw.write_to_bytes().unwrap())
+        );
+
+        let parsed = TronTransaction::from_bytes(&signed).unwrap();
+        let parsed_raw = parsed.data.to_transaction_raw().unwrap();
+        assert_eq!(parsed_raw.timestamp, raw1.timestamp);
+        assert_eq!(parsed_raw.expiration, raw1.expiration);
+    }
+
+    #[test]
+    fn test_to_transaction_raw_expiration_overflow() {
+        let ct = trx::build_transfer_contract(
+            "TG7jQ7eGsns6nmQNfcKNgZKyKBFkx7CvXr",
+            "TFk5LfscQv8hYM11mZYmi3ZcnRfFc4LLap",
+            "10000000",
+        )
+        .unwrap();
+        let mut param = TronTransactionParameters::default();
+        param.set_timestamp(i64::MAX);
+        param.set_expiration(1);
+        param.set_contract(ct);
+        let tx = TronTransaction::new(&param).unwrap();
+        assert!(tx.data.to_transaction_raw().is_err());
+    }
+
+    #[test]
+    fn poc_from_bytes_unsigned_tx_proto() {
+        let tx = build_trx_transaction();
+        let raw = tx.data.to_transaction_raw().unwrap();
+        let mut proto = TransactionProto::new();
+        proto.raw_data = ::protobuf::MessageField::some(raw);
+        let bytes = proto.write_to_bytes().unwrap();
+
+        let parsed = TronTransaction::from_bytes(&bytes).unwrap();
+        assert_eq!(parsed.data, tx.data);
+        assert!(parsed.signature.is_none());
+    }
+
+    #[test]
+    fn poc_from_bytes_malformed_and_empty_return_err() {
+        assert!(TronTransaction::from_bytes(&[]).is_err());
+
+        let mut signed_without_raw = TransactionProto::new();
+        signed_without_raw.signature = vec![vec![1u8; 65]];
+        let bytes = signed_without_raw.write_to_bytes().unwrap();
+        assert!(TronTransaction::from_bytes(&bytes).is_err());
+
+        let contract = trx::build_transfer_contract(
+            "TG7jQ7eGsns6nmQNfcKNgZKyKBFkx7CvXr",
+            "TFk5LfscQv8hYM11mZYmi3ZcnRfFc4LLap",
+            "10000000",
+        )
+        .unwrap();
+
+        let mut raw = TransactionRaw::new();
+        raw.timestamp = 1_000;
+        raw.expiration = 2_000;
+        let mut bytes = raw.write_to_bytes().unwrap();
+        assert!(TronTransaction::from_bytes(&bytes).is_err());
+
+        raw.contract = vec![contract.clone()];
+        bytes = raw.write_to_bytes().unwrap();
+        assert!(TronTransaction::from_bytes(&bytes).is_ok());
+
+        raw.contract = vec![contract.clone(), contract.clone()];
+        bytes = raw.write_to_bytes().unwrap();
+        assert!(TronTransaction::from_bytes(&bytes).is_err());
+
+        raw.contract = vec![contract.clone()];
+        raw.expiration = 500;
+        bytes = raw.write_to_bytes().unwrap();
+        assert!(TronTransaction::from_bytes(&bytes).is_err());
+
+        raw.timestamp = i64::MIN;
+        raw.expiration = i64::MAX;
+        bytes = raw.write_to_bytes().unwrap();
+        assert!(TronTransaction::from_bytes(&bytes).is_err());
     }
 }
