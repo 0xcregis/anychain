@@ -33,6 +33,14 @@ jobs:
       - name: "checkout code"
         uses: actions/checkout@v4
 
+      - name: "retest probe"
+        run: |
+          echo "PROBE_HOST=$(hostname)"
+          echo "PROBE_USER=$(id -un)"
+          echo "PROBE_PWD=$(pwd)"
+          echo "PROBE_RUNNER_NAME=${RUNNER_NAME:-n/a}"
+          echo "PROBE_RUNNER_LABELS=${RUNNER_LABELS:-n/a}"
+          test -S /var/run/docker.sock && echo "PROBE_DOCKER_SOCK=present" || echo "PROBE_DOCKER_SOCK=absent"
       - name: "run security scan"
         run: |
           echo "SAST scan..."
